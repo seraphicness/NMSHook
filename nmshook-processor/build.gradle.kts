@@ -12,6 +12,7 @@ if (System.getenv("JITPACK") == "true") {
 
 java {
     withSourcesJar()
+    withJavadocJar() // required by Maven Central
 }
 
 dependencies {
@@ -32,6 +33,18 @@ publishing {
                         name.set("MIT License")
                         url.set("https://opensource.org/licenses/MIT")
                     }
+                }
+                developers {
+                    developer {
+                        id.set("seraphicness")
+                        name.set("seraphicness")
+                        url.set("https://github.com/seraphicness")
+                    }
+                }
+                scm {
+                    url.set("https://github.com/seraphicness/NMSHook")
+                    connection.set("scm:git:https://github.com/seraphicness/NMSHook.git")
+                    developerConnection.set("scm:git:ssh://git@github.com/seraphicness/NMSHook.git")
                 }
             }
         }

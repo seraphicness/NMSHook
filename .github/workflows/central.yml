@@ -1,0 +1,74 @@
+name: Maven Central
+
+# Publishes nmshook-api and nmshook-processor to Maven Central through the Central Portal.
+# Started by hand (Actions -> Maven Central -> Run workflow), e.g. after a release.
+#
+# One-time setup (repository Settings -> Secrets and variables -> Actions):
+#   secrets   CENTRAL_TOKEN_USERNAME / CENTRAL_TOKEN_PASSWORD  user token from central.sonatype.com (Account -> Generate User Token)
+#             SIGNING_KEY       ASCII-armored private key: gpg --armor --export-secret-keys <id>
+#             SIGNING_PASSWORD  its passphrase
+#   variable  CENTRAL_GROUP     a namespace verified on central.sonatype.com, e.g. io.github.seraphicness
+# The public key must be on a keyserver: gpg --keyserver keyserver.ubuntu.com --send-keys <id>
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without "v" (empty = value from gradle.properties)'
+        required: false
+      publishing:
+        description: 'AUTOMATIC releases once validated; USER_MANAGED waits for "Publish" on central.sonatype.com'
+        type: choice
+        options: [USER_MANAGED, AUTOMATIC]
+        default: USER_MANAGED
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Check configuration
+        env:
+          GROUP: ${{ vars.CENTRAL_GROUP }}
+          HAS_TOKEN: ${{ secrets.CENTRAL_TOKEN_USERNAME != '' && secrets.CENTRAL_TOKEN_PASSWORD != '' }}
+          HAS_KEY: ${{ secrets.SIGNING_KEY != '' }}
+        run: |
+          [[ -n "$GROUP" ]] || { echo "Set the repository variable CENTRAL_GROUP"; exit 1; }
+          [[ "$HAS_TOKEN" == true ]] || { echo "Set the CENTRAL_TOKEN_USERNAME / CENTRAL_TOKEN_PASSWORD secrets"; exit 1; }
+          [[ "$HAS_KEY" == true ]] || { echo "Set the SIGNING_KEY / SIGNING_PASSWORD secrets"; exit 1; }
+      - name: Build signed bundle
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          ORG_GRADLE_PROJECT_centralGroup: ${{ vars.CENTRAL_GROUP }}
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          VERSION="${INPUT_VERSION:-$(sed -n 's/^nmshookVersion=//p' gradle.properties | tr -d '[:space:]')}"
+          ./gradlew build centralBundle -PreleaseVersion="$VERSION" --no-daemon
+      - name: Upload to the Central Portal
+        env:
+          TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          TOKEN_PASS: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          PUBLISHING: ${{ inputs.publishing }}
+        run: |
+          AUTH="$(printf '%s:%s' "$TOKEN_USER" "$TOKEN_PASS" | base64 -w0)"
+          ID="$(curl -fsS -X POST -H "Authorization: Bearer $AUTH" \
+            -F "bundle=@build/central-bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=$PUBLISHING&name=NMSHook")"
+          echo "Deployment $ID"
+          for i in $(seq 1 60); do
+            STATE="$(curl -fsS -X POST -H "Authorization: Bearer $AUTH" \
+              "https://central.sonatype.com/api/v1/publisher/status?id=$ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["deploymentState"])')"
+            echo "state: $STATE"
+            case "$STATE" in
+              VALIDATED|PUBLISHING|PUBLISHED) exit 0 ;;
+              FAILED) curl -fsS -X POST -H "Authorization: Bearer $AUTH" \
+                        "https://central.sonatype.com/api/v1/publisher/status?id=$ID"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "Timed out waiting for validation"; exit 1

@@ -48,6 +48,10 @@ public final class NMSMixinProcessor extends AbstractProcessor {
 
     static final String WARN_ONLY = "nmshook.warnOnly";
     private static final String PKG = "dev.seraphicness.nmshook.api.annotation.";
+
+    /** Created by javac through {@code META-INF/services/javax.annotation.processing.Processor}. */
+    public NMSMixinProcessor() {
+    }
     private static final String NMS_MIXIN = PKG + "NMSMixin";
     private static final String CALLBACK_INFO = "dev.seraphicness.nmshook.api.callback.CallbackInfo";
     private static final String OPERATION = "dev.seraphicness.nmshook.api.callback.Operation";
