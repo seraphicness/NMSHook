@@ -1,0 +1,12 @@
+name: NMSHookExample
+version: '${version}'
+main: dev.seraphicness.nmshook.example.ExamplePlugin
+description: Example plugin for NMSHook (and its integration test)
+api-version: '26.1'
+folia-supported: true
+dependencies:
+  server:
+    NMSHook:
+      load: BEFORE
+      required: true
+      join-classpath: true
