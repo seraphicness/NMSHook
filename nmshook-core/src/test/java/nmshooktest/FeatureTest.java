@@ -545,6 +545,10 @@ class FeatureTest {
         assertNotNull(code);
         assertNotEquals(code[0].length, code[1].length);
         assertEquals(List.of(Target.class), engine.instrumentedClasses());
+        String diff = dev.seraphicness.nmshook.transform.BytecodeDiff.diff(Target.class.getName(), code[0], code[1]);
+        assertTrue(diff.contains("@@ greet(Ljava/lang/String;)Ljava/lang/String; @@"), diff);
+        assertTrue(diff.contains("+ INVOKESTATIC dev/seraphicness/nmshook/transform/HookDispatcher.enterActive(I)Z"), diff);
+        assertFalse(diff.contains("@@ add(II)I @@"), "unchanged methods are not listed");
     }
 
     // ================================================================== concurrency

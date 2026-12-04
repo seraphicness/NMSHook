@@ -3,6 +3,7 @@ package dev.seraphicness.nmshook.plugin;
 import dev.seraphicness.nmshook.api.NMSHookDebug;
 import dev.seraphicness.nmshook.core.DefaultNMSHookEngine;
 import dev.seraphicness.nmshook.hook.HookDefinition;
+import dev.seraphicness.nmshook.transform.BytecodeDiff;
 import io.papermc.paper.command.brigadier.BasicCommand;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
 import net.kyori.adventure.text.Component;
@@ -10,6 +11,9 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.plugin.Plugin;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -25,12 +29,15 @@ import java.util.stream.Stream;
  * /nmshook profile on|off|reset  per-hook timing
  * /nmshook debug on|off          bytecode dump + slow-phase logging
  * /nmshook reload                reload config.yml
+ * /nmshook conflicts             competing Mixins / REPLACE hooks
+ * /nmshook trace &lt;id&gt; [n|off]    log the next n calls of a hook in detail
+ * /nmshook dump [class]          instrumented classes / bytecode diff of one class
  * </pre>
  */
 final class NMSHookCommand implements BasicCommand {
 
     private static final List<String> SUBCOMMANDS =
-            List.of("list", "info", "enable", "disable", "profile", "debug", "reload");
+            List.of("list", "info", "enable", "disable", "profile", "debug", "reload", "conflicts", "trace", "dump");
 
     private final NMSHookPlugin plugin;
     private final DefaultNMSHookEngine engine;
@@ -64,6 +71,9 @@ final class NMSHookCommand implements BasicCommand {
                 plugin.applyConfig();
                 ok(sender, "config.yml reloaded");
             }
+            case "conflicts" -> conflicts(sender);
+            case "trace" -> withHook(sender, args, hook -> trace(sender, hook, args));
+            case "dump" -> dump(sender, args);
             default -> usage(sender);
         }
     }
@@ -76,6 +86,11 @@ final class NMSHookCommand implements BasicCommand {
         }
         String prefix = args[args.length - 1];
         return switch (args[0].toLowerCase(Locale.ROOT)) {
+            case "trace" -> args.length == 2 ? engine.hooks().stream()
+                    .map(h -> String.valueOf(h.getId())).filter(s -> s.startsWith(prefix)).toList()
+                    : Stream.of("10", "100", "off").filter(s -> s.startsWith(prefix)).toList();
+            case "dump" -> engine.instrumentedClasses().stream().map(Class::getName)
+                    .filter(s -> s.toLowerCase(Locale.ROOT).contains(prefix.toLowerCase(Locale.ROOT))).toList();
             case "info", "enable", "disable" -> engine.hooks().stream()
                     .map(h -> String.valueOf(h.getId())).filter(s -> s.startsWith(prefix)).toList();
             case "profile" -> Stream.of("on", "off", "reset").filter(s -> s.startsWith(prefix)).toList();
@@ -98,8 +113,11 @@ final class NMSHookCommand implements BasicCommand {
                 : String.valueOf(engine.executor().getFailureThreshold()));
         line(sender, "Profiling", NMSHookDebug.isProfiling() ? "on" : "off");
         line(sender, "Debug", NMSHookDebug.isEnabled() ? "on" : "off");
-        sender.sendMessage(Component.text("/nmshook list | info <id> | enable|disable <id> | profile on|off|reset"
-                + " | debug on|off | reload", NamedTextColor.GRAY));
+        int conflicts = engine.conflicts().size();
+        line(sender, "Conflicts", conflicts == 0 ? "none" : conflicts + " — /nmshook conflicts"
+                + (engine.isStrictConflicts() ? " (strict)" : ""));
+        sender.sendMessage(Component.text("/nmshook list | info <id> | enable|disable <id> | trace <id> [n|off]"
+                + " | conflicts | dump [class] | profile on|off|reset | debug on|off | reload", NamedTextColor.GRAY));
     }
 
     private void list(CommandSender sender, String filter) {
@@ -141,6 +159,7 @@ final class NMSHookCommand implements BasicCommand {
         line(sender, "State", h.isEnabled() ? "enabled" : "disabled: " + h.getDisabledReason());
         line(sender, "Calls", String.valueOf(h.getCalls()));
         line(sender, "Failures", h.getFailures() + " total, " + h.getConsecutiveFailures() + " in a row");
+        if (h.getTraceRemaining() > 0) line(sender, "Tracing", h.getTraceRemaining() + " call(s) left");
         if (h.getTotalNanos() > 0 && h.getCalls() > 0) {
             line(sender, "Avg time", "%.3f µs".formatted(h.getTotalNanos() / 1000.0 / h.getCalls()));
         }
@@ -175,6 +194,76 @@ final class NMSHookCommand implements BasicCommand {
                 ok(sender, "Debug off");
             }
             default -> error(sender, "/nmshook debug on|off");
+        }
+    }
+
+    private void conflicts(CommandSender sender) {
+        List<String> conflicts = engine.conflicts();
+        if (conflicts.isEmpty()) {
+            ok(sender, "No conflicts" + (engine.isStrictConflicts() ? " (strict-conflicts on)" : ""));
+            return;
+        }
+        sender.sendMessage(Component.text(conflicts.size() + " conflict(s)"
+                + (engine.isStrictConflicts() ? " (strict-conflicts on: new ones are rejected)" : ""), NamedTextColor.GOLD));
+        conflicts.forEach(c -> sender.sendMessage(Component.text("  " + c, NamedTextColor.YELLOW)));
+    }
+
+    private void trace(CommandSender sender, HookDefinition hook, String[] args) {
+        String arg = args.length > 2 ? args[2].toLowerCase(Locale.ROOT) : "10";
+        if (arg.equals("off")) {
+            engine.trace(hook.getId(), 0);
+            ok(sender, "Tracing of #" + hook.getId() + " stopped");
+            return;
+        }
+        int count;
+        try {
+            count = Math.max(1, Math.min(10_000, Integer.parseInt(arg)));
+        } catch (NumberFormatException e) {
+            error(sender, "/nmshook trace <id> [count|off]");
+            return;
+        }
+        engine.trace(hook.getId(), count);
+        ok(sender, "Logging the next " + count + " call(s) of #" + hook.getId() + " to the console");
+    }
+
+    private void dump(CommandSender sender, String[] args) {
+        List<Class<?>> classes = engine.instrumentedClasses();
+        if (args.length < 2) {
+            if (classes.isEmpty()) {
+                sender.sendMessage(Component.text("No instrumented classes", NamedTextColor.GRAY));
+                return;
+            }
+            sender.sendMessage(Component.text("Instrumented classes (/nmshook dump <class>):", NamedTextColor.GOLD));
+            classes.forEach(c -> sender.sendMessage(Component.text("  " + c.getName(), NamedTextColor.WHITE)));
+            return;
+        }
+        String wanted = args[1];
+        List<Class<?>> matches = classes.stream()
+                .filter(c -> c.getName().equals(wanted) || c.getSimpleName().equals(wanted)).toList();
+        if (matches.size() != 1) {
+            error(sender, matches.isEmpty() ? "Not an instrumented class: " + wanted
+                    : "Ambiguous: " + String.join(", ", matches.stream().map(Class::getName).toList()));
+            return;
+        }
+        Class<?> cls = matches.getFirst();
+        byte[][] code = engine.bytecode(cls);
+        if (code == null) {
+            error(sender, "No bytecode recorded for " + cls.getName());
+            return;
+        }
+        try {
+            Path dir = plugin.getDataFolder().toPath().resolve("dump").resolve(cls.getName());
+            Files.createDirectories(dir);
+            Files.write(dir.resolve("original.class"), code[0]);
+            Files.write(dir.resolve("instrumented.class"), code[1]);
+            String diff = BytecodeDiff.diff(cls.getName(), code[0], code[1]);
+            Files.writeString(dir.resolve("diff.txt"), diff);
+            long added = diff.lines().filter(l -> l.startsWith("+ ")).count();
+            long removed = diff.lines().filter(l -> l.startsWith("- ")).count();
+            ok(sender, "Dumped " + cls.getSimpleName() + " (+" + added + " / -" + removed + " instructions) to "
+                    + plugin.getDataFolder().toPath().relativize(dir) + "/ (original.class, instrumented.class, diff.txt)");
+        } catch (IOException | RuntimeException e) {
+            error(sender, "Dump failed: " + e);
         }
     }
 
@@ -230,7 +319,7 @@ final class NMSHookCommand implements BasicCommand {
     }
 
     private static void usage(CommandSender sender) {
-        error(sender, "Usage: /nmshook [list [filter] | info <id> | enable <id> | disable <id> | profile on|off|reset"
-                + " | debug on|off | reload]");
+        error(sender, "Usage: /nmshook [list [filter] | info <id> | enable <id> | disable <id> | trace <id> [n|off]"
+                + " | conflicts | dump [class] | profile on|off|reset | debug on|off | reload]");
     }
 }

@@ -4,6 +4,11 @@
 # 0 = never disable.
 failure-threshold: 10
 
+# Reject a Mixin that conflicts with an already registered one (two @Overwrite of one method, two
+# @Redirect of one call, a @Redirect and a @WrapOperation of one call...) instead of only logging a warning.
+# Current conflicts: /nmshook conflicts
+strict-conflicts: false
+
 # Record per-hook execution time (shown by /nmshook list). Can also be toggled with /nmshook profile on|off.
 profiling: false
 

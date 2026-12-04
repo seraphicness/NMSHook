@@ -69,6 +69,7 @@ public final class NMSHookPlugin extends JavaPlugin {
         reloadConfig();
         var config = getConfig();
         engine.executor().setFailureThreshold(config.getInt("failure-threshold", 10));
+        engine.setStrictConflicts(config.getBoolean("strict-conflicts", false));
         NMSHookDebug.setProfiling(config.getBoolean("profiling", false));
         NMSHookDebug.setSlowThreshold((long) (config.getDouble("slow-threshold-ms", 1.0) * 1_000_000));
         if (config.getBoolean("debug", false) || Boolean.getBoolean("nmshook.debug")) {
