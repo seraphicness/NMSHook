@@ -16,7 +16,13 @@ import java.lang.annotation.Target;
  *   <li>{@code @At("TAIL")} / {@code @At("RETURN")} — after the method returns.</li>
  *   <li>{@code @At(value = "INVOKE", target = ..., shift = ...)} — before/after a call inside the method;
  *       {@code ci.cancel()} (with {@code cancellable = true}) returns from the target method immediately.</li>
+ *   <li>{@code @At(value = "FIELD", target = ..., opcode = ...)} — before/after a field read/write, same rules.</li>
  * </ul>
+ *
+ * <p>INVOKE / FIELD injections can also read local variables: add parameters annotated with {@link Local}
+ * after the CallbackInfo, e.g. {@code (CallbackInfo ci, @Local(index = 2) int y)}.
+ *
+ * <p>Constructors: {@code method = "<init>"} with {@code @At("TAIL")} runs after the constructor finished.
  */
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)

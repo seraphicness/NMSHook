@@ -5,7 +5,6 @@ import dev.seraphicness.nmshook.agent.NMSAgent;
 import dev.seraphicness.nmshook.api.NMSHookDebug;
 import dev.seraphicness.nmshook.api.NMSHookLib;
 import dev.seraphicness.nmshook.core.DefaultNMSHookEngine;
-import dev.seraphicness.nmshook.resolver.NMSClassResolver;
 import dev.seraphicness.nmshook.resolver.VersionDetector;
 import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -31,7 +30,13 @@ public final class NMSHookPlugin extends JavaPlugin {
         NMSAgent agent = new NMSAgent(new AttachStrategy.DynamicAttach());
 
         // 2. Version check (warns outside 26.1 – 26.3)
-        new NMSClassResolver(new VersionDetector()).loadMappings();
+        // Minecraft 26.1+ ships unobfuscated and Paper runs with Mojang names: no remapping is needed.
+        VersionDetector versions = new VersionDetector();
+        String version = versions.detect();
+        if (!versions.isSupported(version)) {
+            getLogger().warning("Minecraft " + version + " is outside the supported range "
+                    + VersionDetector.SUPPORTED_RANGE + ". Hooks may fail.");
+        }
 
         // 3. Engine
         engine = new DefaultNMSHookEngine(agent.getInstrumentation(), getLogger());

@@ -14,6 +14,14 @@ import java.lang.annotation.Target;
  * private void keepAlive(Entity entity) { // skip discard() }
  * }</pre>
  * If the handler throws (or is disabled), the original call is executed instead.
+ *
+ * <p>Field accesses can be redirected too, with {@code @At(value = "FIELD", target = "Lowner;name:Ltype;")}:
+ * <ul>
+ *   <li>read of an instance field: {@code T handler(Owner receiver)}; static field: {@code T handler()}</li>
+ *   <li>write of an instance field: {@code void handler(Owner receiver, T value)}; static: {@code void handler(T value)}</li>
+ * </ul>
+ * Only one Redirect can apply to an instruction; use {@link WrapOperation} when several plugins may want
+ * to change the same call.
  */
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)
@@ -22,6 +30,6 @@ public @interface Redirect {
     /** Target (outer) method, optionally with descriptor. */
     String method();
 
-    /** Must be {@code @At(value = "INVOKE", target = ...)}. */
+    /** {@code @At(value = "INVOKE", target = ...)} or {@code @At(value = "FIELD", target = ...)}. */
     At at();
 }

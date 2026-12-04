@@ -1,9 +1,13 @@
 package dev.seraphicness.nmshook.api;
 
+import dev.seraphicness.nmshook.api.hook.HookContext;
 import dev.seraphicness.nmshook.api.hook.HookListener;
 import dev.seraphicness.nmshook.api.hook.HookPoint;
 import dev.seraphicness.nmshook.api.hook.HookRequest;
 import dev.seraphicness.nmshook.api.target.MethodSelector;
+
+import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Fluent builder for configuring lambda hooks.
@@ -15,6 +19,7 @@ import dev.seraphicness.nmshook.api.target.MethodSelector;
  *     .params(ServerLevel.class, DamageSource.class, float.class) // optional: pick one overload
  *     .at(HookPoint.BEFORE)
  *     .cancellable(true)
+ *     .filter(ctx -> ctx.arg(2, float.class) > 1f)                 // optional
  *     .listener(ctx -> { ... })
  *     .register();
  * }</pre>
@@ -29,6 +34,7 @@ public final class HookBuilder {
     private boolean cancellable;
     private int priority = 1000;
     private HookListener listener;
+    private Predicate<HookContext> filter;
 
     HookBuilder() {
     }
@@ -43,7 +49,11 @@ public final class HookBuilder {
         return this;
     }
 
-    /** Method name, optionally with a JVM descriptor: {@code "hurtServer"} or {@code "hurtServer(...)Z"}. */
+    /**
+     * Method name, optionally with a JVM descriptor: {@code "hurtServer"} or {@code "hurtServer(...)Z"}.
+     * Name alternatives ({@code "hurt|hurtServer"}) pick the first name that exists; {@code "<init>"} selects
+     * constructors (AFTER only).
+     */
     public HookBuilder method(String method) {
         MethodSelector parsed = MethodSelector.parse(method);
         this.methodName = parsed.name();
@@ -79,6 +89,23 @@ public final class HookBuilder {
         return this;
     }
 
+    /**
+     * Only calls for which {@code filter} returns true reach the listener. Several filters are combined with AND.
+     * The filter runs on the hooked thread for every call, so keep it cheap; a throwing filter counts as a hook
+     * failure.
+     */
+    public HookBuilder filter(Predicate<HookContext> filter) {
+        Objects.requireNonNull(filter, "filter");
+        this.filter = this.filter == null ? filter : this.filter.and(filter);
+        return this;
+    }
+
+    /** Shortcut for {@code filter(ctx -> type.isInstance(ctx.getInstance()))}: only instances of {@code type}. */
+    public HookBuilder instanceOf(Class<?> type) {
+        Objects.requireNonNull(type, "type");
+        return filter(ctx -> type.isInstance(ctx.getInstance()));
+    }
+
     public HookBuilder listener(HookListener listener) {
         this.listener = listener;
         return this;
@@ -95,7 +122,7 @@ public final class HookBuilder {
         if (at == null) throw new IllegalStateException("at (HookPoint) is required");
         if (listener == null) throw new IllegalStateException("listener is required");
         var request = new HookRequest(owner, target, new MethodSelector(methodName, descriptor),
-                at, cancellable, priority, listener);
+                at, cancellable, priority, listener, filter);
         return NMSHookLib.engine().registerHook(request);
     }
 }

@@ -6,6 +6,7 @@ import dev.seraphicness.nmshook.transform.HookDispatcher;
 import dev.seraphicness.nmshook.transform.PointInspection;
 import dev.seraphicness.nmshook.transform.PointSpec;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -26,11 +27,48 @@ final class TargetValidator {
     private TargetValidator() {
     }
 
+    /**
+     * Picks the first existing name of a selector with name alternatives ({@code "hurt|hurtServer"}).
+     * Selectors without alternatives are returned unchanged.
+     */
+    static MethodSelector resolveAlias(Class<?> owner, MethodSelector selector, String who) {
+        if (!selector.hasAlternatives()) return selector;
+        List<String> names = selector.alternatives();
+        if (names.isEmpty()) throw new HookTargetException(who + ": empty method name alternatives: " + selector);
+        for (String name : names) {
+            MethodSelector candidate = selector.withName(name);
+            if (candidate.isConstructor() ? !candidate.findConstructors(owner).isEmpty()
+                    : !candidate.findDeclared(owner).isEmpty()) {
+                return candidate;
+            }
+        }
+        throw new HookTargetException(who + ": none of the alternatives " + names + " exists on " + owner.getName()
+                + ". " + notFoundMessage(owner, selector.withName(names.getFirst())));
+    }
+
+    /** Resolves the constructors a {@code "<init>"} selector targets, or throws with the available ones. */
+    static List<Constructor<?>> resolveConstructors(Class<?> owner, MethodSelector selector, Logger logger, String who) {
+        List<Constructor<?>> found = selector.findConstructors(owner);
+        if (found.isEmpty()) {
+            throw new HookTargetException(who + ": no constructor of " + owner.getName() + " matches "
+                    + selector.descriptor() + ". Available: " + String.join(", ",
+                    Arrays.stream(owner.getDeclaredConstructors()).filter(c -> !c.isSynthetic())
+                            .map(c -> "<init>" + MethodSelector.descriptorOf(c)).sorted().toList()));
+        }
+        if (!selector.hasDescriptor() && found.size() > 1 && logger != null) {
+            logger.warning(who + ": " + owner.getSimpleName() + " has " + found.size()
+                    + " constructors; the hook applies to all of them: "
+                    + String.join(" | ", found.stream().map(MethodSelector::pretty).toList()));
+        }
+        return found;
+    }
+
     /** Resolves the methods a selector targets on {@code owner}, or throws with suggestions. */
     static List<Method> resolve(Class<?> owner, MethodSelector selector, Logger logger, String who) {
         if (selector.name().equals("<init>") || selector.name().equals("<clinit>")) {
-            throw new HookTargetException(who + ": constructors and static initializers cannot be hooked ("
-                    + owner.getName() + "#" + selector.name() + ")");
+            throw new HookTargetException(who + ": " + (selector.isConstructor()
+                    ? "constructors only support AFTER hooks (lambda) and @Inject at TAIL (Mixin)"
+                    : "static initializers cannot be hooked") + " (" + owner.getName() + "#" + selector.name() + ")");
         }
         List<Method> found = selector.findDeclared(owner);
         if (found.isEmpty()) {
@@ -146,8 +184,14 @@ final class TargetValidator {
                     + " has " + inspection.candidates() + " matching instruction(s) for " + spec.describe()
                     + " (ordinal is 0-based)");
         }
-        String message = switch (spec.kind()) {
-            case HookDispatcher.KIND_INJECT, HookDispatcher.KIND_REDIRECT -> {
+        String message = spec.field() ? fieldMessage(spec, inspection, where) : switch (spec.kind()) {
+            case HookDispatcher.KIND_MODIFY_CONSTANT -> {
+                List<String> constants = new ArrayList<>(new LinkedHashSet<>(inspection.seenCalls()));
+                yield "no constant " + spec.describe().substring("CONSTANT ".length()) + " in " + where + "."
+                        + (constants.isEmpty() ? " The method uses no constants."
+                        : " Constants found: " + String.join(", ", constants.stream().limit(20).toList()));
+            }
+            case HookDispatcher.KIND_INJECT, HookDispatcher.KIND_REDIRECT, HookDispatcher.KIND_WRAP -> {
                 List<String> calls = new ArrayList<>(new LinkedHashSet<>(inspection.seenCalls()));
                 String wanted = spec.invokeName().toLowerCase(Locale.ROOT);
                 calls.sort(Comparator.comparingInt(c -> c.toLowerCase(Locale.ROOT).contains(wanted) ? 0 : 1));
@@ -164,5 +208,16 @@ final class TargetValidator {
             default -> "point not found in " + where;
         };
         throw new HookTargetException(who + ": " + message);
+    }
+
+    private static String fieldMessage(PointSpec spec, PointInspection inspection, String where) {
+        List<String> fields = new ArrayList<>(new LinkedHashSet<>(inspection.seenCalls()));
+        return "no " + (spec.fieldOpcode() < 0 ? "access to" : PointSpec.opcodeName(spec.fieldOpcode()) + " of")
+                + " field " + spec.invokeOwner() + "." + spec.invokeName()
+                + (spec.invokeDesc() != null ? ":" + spec.invokeDesc() : "") + " in " + where + "."
+                + (fields.isEmpty() ? " The method accesses no fields."
+                : " Field accesses found: " + String.join(", ", fields.stream().limit(15).toList())
+                + (fields.size() > 15 ? ", ..." : ""))
+                + " Note: the owner must be the class named in the bytecode.";
     }
 }

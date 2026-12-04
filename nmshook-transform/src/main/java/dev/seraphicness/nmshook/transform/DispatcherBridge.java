@@ -23,7 +23,7 @@ public final class DispatcherBridge {
         }
         this.dispatcher = dispatcher;
         this.setHandlers = dispatcher.getMethod("setHandlers", MethodHandle.class, MethodHandle.class,
-                MethodHandle.class);
+                MethodHandle.class, MethodHandle.class);
         this.setFlags = dispatcher.getMethod("setFlags", int.class, int.class);
         this.reset = dispatcher.getMethod("reset");
         this.pass = dispatcher.getField("PASS").get(null);
@@ -38,9 +38,9 @@ public final class DispatcherBridge {
         return pass;
     }
 
-    public void setHandlers(MethodHandle enter, MethodHandle exit, MethodHandle point) {
+    public void setHandlers(MethodHandle enter, MethodHandle exit, MethodHandle point, MethodHandle thrown) {
         try {
-            setHandlers.invoke(null, enter, exit, point);
+            setHandlers.invoke(null, enter, exit, point, thrown);
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(e);
         }

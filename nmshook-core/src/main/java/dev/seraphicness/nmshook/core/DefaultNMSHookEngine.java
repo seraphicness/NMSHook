@@ -1,6 +1,9 @@
 package dev.seraphicness.nmshook.core;
 
 import dev.seraphicness.nmshook.api.HookHandle;
+import dev.seraphicness.nmshook.api.callback.Operation;
+import dev.seraphicness.nmshook.api.hook.HookContext;
+import dev.seraphicness.nmshook.api.hook.HookListener;
 import dev.seraphicness.nmshook.api.NMSHookEngine;
 import dev.seraphicness.nmshook.api.hook.HookRequest;
 import dev.seraphicness.nmshook.api.target.HookTargetException;
@@ -25,6 +28,7 @@ import java.lang.instrument.Instrumentation;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -38,6 +42,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Predicate;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
@@ -46,7 +51,8 @@ import java.util.logging.Logger;
  * <h2>Sites</h2>
  * A <i>method site</i> is one (class, method selector) pair carrying method-level advice; all BEFORE /
  * AFTER / REPLACE hooks on it share the site. A <i>point site</i> is one instruction-level rewrite
- * (INVOKE inject, Redirect, ModifyVariable, ModifyReturnValue) owned by a single hook. Each site has a
+ * (INVOKE/FIELD inject, Redirect, ModifyVariable, ModifyReturnValue, ModifyConstant) owned by a single hook,
+ * or a <i>wrap site</i> shared by every WrapOperation of the same instruction (chained). Each site has a
  * numeric id that is baked into the bytecode; the dispatcher calls back into {@link #onEnter},
  * {@link #onExit} and {@link #onPoint} with it.
  *
@@ -73,6 +79,8 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
     private int nextSiteId = 1;
     private volatile Site[] sites = new Site[64];
     private final Map<String, MethodSite> methodSites = new HashMap<>();
+    /** instruction key -> wrap site (all WrapOperations of one instruction share it) */
+    private final Map<String, WrapSite> wrapSites = new HashMap<>();
     /** hook id -> site */
     private final Map<Integer, Site> siteOfHook = new HashMap<>();
     /** registration (group) id -> hooks */
@@ -80,6 +88,8 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
     /** registration id -> Mixin definition (for conflict detection) */
     private final Map<Integer, MixinDefinition> mixins = new LinkedHashMap<>();
     private volatile boolean closed;
+    /** Reject Mixins that conflict with already registered ones instead of only warning. */
+    private volatile boolean strictConflicts;
 
     public DefaultNMSHookEngine(Instrumentation instrumentation, Logger logger) {
         this.logger = Objects.requireNonNull(logger, "logger");
@@ -96,7 +106,10 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
                     .bindTo(this);
             MethodHandle point = lookup.findVirtual(DefaultNMSHookEngine.class, "onPoint",
                     MethodType.methodType(Object.class, int.class, Object[].class)).bindTo(this);
-            bridge.setHandlers(enter, exit, point);
+            MethodHandle thrown = lookup.findVirtual(DefaultNMSHookEngine.class, "onThrow",
+                    MethodType.methodType(Object.class, int.class, Object.class, Object[].class, Throwable.class))
+                    .bindTo(this);
+            bridge.setHandlers(enter, exit, point, thrown);
         } catch (ReflectiveOperationException e) {
             rewriter.close();
             throw new IllegalStateException("Failed to wire HookDispatcher", e);
@@ -114,27 +127,53 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         Objects.requireNonNull(request.target(), "target");
         Objects.requireNonNull(request.method(), "method");
         Objects.requireNonNull(request.listener(), "listener");
+        Objects.requireNonNull(request.at(), "at");
         HookDefinition.Kind kind = switch (request.at()) {
             case BEFORE -> HookDefinition.Kind.BEFORE;
             case AFTER -> HookDefinition.Kind.AFTER;
             case REPLACE -> HookDefinition.Kind.REPLACE;
+            case THROW -> HookDefinition.Kind.THROW;
         };
         String who = "Hook " + request.target().getSimpleName() + "#" + request.method();
+        HookListener listener = withFilter(request.listener(), request.filter());
         synchronized (lock) {
             ensureOpen();
-            List<Method> methods = TargetValidator.resolve(request.target(), request.method(), logger, who);
+            MethodSelector selector = TargetValidator.resolveAlias(request.target(), request.method(), who);
+            List<? extends Executable> methods = resolveExecutables(request.target(), selector, kind, who);
             var def = HookDefinition.method(request.owner(), request.listener().getClass().getClassLoader(),
-                    request.target(), request.method(), kind, request.cancellable() || kind == HookDefinition.Kind.REPLACE,
-                    new HookPriority(request.priority()), request.listener(), "lambda");
+                    request.target(), selector, kind, request.cancellable() || kind == HookDefinition.Kind.REPLACE,
+                    new HookPriority(request.priority()), listener, request.filter() != null ? "lambda (filtered)" : "lambda");
             var batch = new Batch();
-            MethodSite site = batch.methodSite(request.target(), request.method(), methods);
+            MethodSite site = batch.methodSite(request.target(), selector, methods);
             batch.commit();
             attach(site, def);
             registrations.put(def.getGroupId(), List.of(def));
             logger.info("[NMSHook] Hook #%d registered: %s#%s @%s (priority=%d)".formatted(def.getId(),
-                    request.target().getSimpleName(), request.method(), request.at(), request.priority()));
+                    request.target().getSimpleName(), selector, request.at(), request.priority()));
             return new Handle(def.getGroupId());
         }
+    }
+
+    /** Wraps a listener so that only calls accepted by {@code filter} reach it. */
+    private static HookListener withFilter(HookListener listener, Predicate<HookContext> filter) {
+        if (filter == null) return listener;
+        return ctx -> {
+            if (filter.test(ctx)) listener.onHook(ctx);
+        };
+    }
+
+    /** Methods (or, for {@code <init>} with an AFTER hook, constructors) a method-level hook applies to. */
+    private List<? extends Executable> resolveExecutables(Class<?> owner, MethodSelector selector,
+                                                          HookDefinition.Kind kind, String who) {
+        if (selector.isConstructor()) {
+            if (kind != HookDefinition.Kind.AFTER) {
+                throw new HookTargetException(who + ": constructors only support AFTER hooks (lambda) / @Inject at "
+                        + "TAIL (Mixin): before the super constructor call the instance does not exist yet, and "
+                        + "replacing or skipping a constructor would leave the object uninitialized");
+            }
+            return TargetValidator.resolveConstructors(owner, selector, logger, who);
+        }
+        return TargetValidator.resolve(owner, selector, logger, who);
     }
 
     // ==================================================================== registration: Mixins
@@ -148,48 +187,69 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
 
         synchronized (lock) {
             ensureOpen();
+            List<ConflictDetector.Conflict> conflicts = mixinConflicts(target, definition);
+            if (!conflicts.isEmpty() && strictConflicts) {
+                throw new HookTargetException("Mixin " + mixinClass.getName() + " conflicts with registered Mixins "
+                        + "(strict-conflicts is on): " + String.join("; ",
+                        conflicts.stream().map(ConflictDetector.Conflict::describe).toList()));
+            }
             var batch = new Batch();
             List<Runnable> attachments = new ArrayList<>();
             List<HookDefinition> created = new ArrayList<>();
 
             for (MixinMethod m : definition.getMethods()) {
                 String who = m.describe();
-                List<Method> methods = TargetValidator.resolve(target, m.getTarget(), logger, who);
+                MethodSelector selector = TargetValidator.resolveAlias(target, m.getTarget(), who);
                 if (!m.getType().isPoint()) {
-                    checkMethodHandler(m, methods, who);
                     HookDefinition.Kind kind = switch (m.getType()) {
                         case INJECT_HEAD, MODIFY_ARG -> HookDefinition.Kind.BEFORE;
                         case INJECT_TAIL -> HookDefinition.Kind.AFTER;
                         case OVERWRITE -> HookDefinition.Kind.REPLACE;
                         default -> throw new IllegalStateException();
                     };
+                    List<? extends Executable> methods = resolveExecutables(target, selector, kind, who);
+                    checkMethodHandler(m, methods, who);
                     int priority = definition.getPriority();
                     if (m.getType() == MixinMethod.Type.MODIFY_ARG) priority = Math.max(0, priority - 100);
-                    var def = HookDefinition.method(owner, source, target, m.getTarget(), kind,
+                    var def = HookDefinition.method(owner, source, target, selector, kind,
                             m.isCancellable() || kind == HookDefinition.Kind.REPLACE, new HookPriority(priority),
                             adapter.toListener(m), who);
-                    MethodSite site = batch.methodSite(target, m.getTarget(), methods);
+                    MethodSite site = batch.methodSite(target, selector, methods);
                     created.add(def);
                     attachments.add(() -> attach(site, def));
                 } else {
+                    if (selector.isConstructor()) {
+                        throw new HookTargetException(who + ": instruction-level hooks inside constructors are not "
+                                + "supported; use @Inject(method = \"<init>\", at = @At(\"TAIL\"))");
+                    }
+                    List<Method> methods = TargetValidator.resolve(target, selector, logger, who);
                     boolean outerStatic = staticness(methods, who);
-                    PointSpec spec = toPointSpec(m);
-                    TargetValidator.checkPoint(target, m.getTarget(), spec,
-                            ClassRewriter.inspect(target, m.getTarget(), spec), who);
+                    PointSpec spec = toPointSpec(m, methods);
+                    TargetValidator.checkPoint(target, selector, spec,
+                            ClassRewriter.inspect(target, selector, spec), who);
                     checkPointHandler(m, methods, spec, who);
                     HookDefinition.Kind kind = switch (m.getType()) {
                         case INJECT_INVOKE -> HookDefinition.Kind.INVOKE;
                         case REDIRECT -> HookDefinition.Kind.REDIRECT;
                         case MODIFY_VARIABLE -> HookDefinition.Kind.MODIFY_VARIABLE;
+                        case MODIFY_CONSTANT -> HookDefinition.Kind.MODIFY_CONSTANT;
+                        case WRAP_OPERATION -> HookDefinition.Kind.WRAP;
                         default -> HookDefinition.Kind.MODIFY_RETURN;
                     };
-                    var def = HookDefinition.point(owner, source, target, m.getTarget(), kind, m.isCancellable(),
+                    var def = HookDefinition.point(owner, source, target, selector, kind, m.isCancellable(),
                             new HookPriority(definition.getPriority()), adapter.toPointHandler(m, outerStatic),
                             who, spec.describe());
-                    PointSite site = batch.pointSite(target, m.getTarget(), methods, spec, def,
-                            expectedPointResult(m, methods, spec, target), outerStatic);
-                    created.add(def);
-                    attachments.add(() -> attachPoint(site));
+                    Class<?> expected = expectedPointResult(m, methods, spec, target);
+                    if (kind == HookDefinition.Kind.WRAP) {
+                        WrapSite site = batch.wrapSite(target, selector, methods, spec, expected, outerStatic,
+                                m.getHandlerMethod().getParameterCount() - 1);
+                        created.add(def);
+                        attachments.add(() -> attachWrap(site, def));
+                    } else {
+                        PointSite site = batch.pointSite(target, selector, methods, spec, def, expected, outerStatic);
+                        created.add(def);
+                        attachments.add(() -> attachPoint(site));
+                    }
                 }
             }
 
@@ -199,19 +259,28 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
             created.forEach(d -> d.setGroupId(groupId));
             registrations.put(groupId, List.copyOf(created));
             mixins.put(groupId, definition);
-            conflictDetector.detect(mixins.values().stream().filter(d -> d.getTargetClass() == target).toList());
+            conflicts.forEach(c -> logger.warning("[NMSHook Conflict] " + c.describe()));
             logger.info("[NMSHook] Mixin #%d registered: %s -> %s (%d handler(s))".formatted(groupId,
                     mixinClass.getSimpleName(), target.getSimpleName(), created.size()));
             return new Handle(groupId);
         }
     }
 
-    private static void checkMethodHandler(MixinMethod m, List<Method> methods, String who) {
+    /** Conflicts the new Mixin would introduce on its target class. Must hold {@link #lock}. */
+    private List<ConflictDetector.Conflict> mixinConflicts(Class<?> target, MixinDefinition added) {
+        List<MixinDefinition> before = mixins.values().stream().filter(d -> d.getTargetClass() == target).toList();
+        List<MixinDefinition> after = new ArrayList<>(before);
+        after.add(added);
+        List<String> existing = conflictDetector.detect(before).stream().map(ConflictDetector.Conflict::describe).toList();
+        return conflictDetector.detect(after).stream().filter(c -> !existing.contains(c.describe())).toList();
+    }
+
+    private static void checkMethodHandler(MixinMethod m, List<? extends Executable> methods, String who) {
         Method handler = m.getHandlerMethod();
         switch (m.getType()) {
-            case INJECT_HEAD, INJECT_TAIL -> checkInjectParams(handler, methods, who);
+            case INJECT_HEAD, INJECT_TAIL -> checkInjectParams(handler, m.callbackIndex(), methods, who);
             case MODIFY_ARG -> {
-                for (Method target : methods) {
+                for (Executable target : methods) {
                     if (m.getArgIndex() >= target.getParameterCount()) {
                         throw new HookTargetException(who + ": @ModifyArg index " + m.getArgIndex() + " but "
                                 + MethodSelector.pretty(target) + " has " + target.getParameterCount() + " parameter(s)");
@@ -228,10 +297,11 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         }
     }
 
-    private static void checkInjectParams(Method handler, List<Method> methods, String who) {
-        Class<?>[] declared = Arrays.copyOf(handler.getParameterTypes(), handler.getParameterCount() - 1);
+    private static void checkInjectParams(Method handler, int callbackIndex, List<? extends Executable> methods,
+                                          String who) {
+        Class<?>[] declared = Arrays.copyOf(handler.getParameterTypes(), callbackIndex);
         if (declared.length == 0) return;
-        for (Method target : methods) {
+        for (Executable target : methods) {
             if (!Arrays.equals(declared, target.getParameterTypes())) {
                 throw new HookTargetException(who + ": handler parameters (" + String.join(", ",
                         Arrays.stream(declared).map(Class::getSimpleName).toList()) + ") must match "
@@ -251,30 +321,85 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         return first;
     }
 
-    private static PointSpec toPointSpec(MixinMethod m) {
+    private static PointSpec toPointSpec(MixinMethod m, List<Method> methods) {
         return switch (m.getType()) {
-            case INJECT_INVOKE, REDIRECT -> {
+            case INJECT_INVOKE, REDIRECT, WRAP_OPERATION -> {
                 String[] t;
                 try {
-                    t = PointSpec.parseInvokeTarget(m.getInvokeTarget());
+                    t = m.isField() ? PointSpec.parseFieldTarget(m.getInvokeTarget())
+                            : PointSpec.parseInvokeTarget(m.getInvokeTarget());
                 } catch (IllegalArgumentException e) {
                     throw new HookTargetException(m.describe() + ": " + e.getMessage());
                 }
-                yield m.getType() == MixinMethod.Type.REDIRECT
-                        ? PointSpec.redirect(t[0], t[1], t[2], m.getOrdinal())
-                        : PointSpec.inject(t[0], t[1], t[2], m.isShiftAfter(), m.getOrdinal(), m.isCancellable());
+                yield switch (m.getType()) {
+                    case REDIRECT -> m.isField()
+                            ? PointSpec.redirectField(t[0], t[1], t[2], m.getFieldOpcode(), m.getOrdinal())
+                            : PointSpec.redirect(t[0], t[1], t[2], m.getOrdinal());
+                    case WRAP_OPERATION -> PointSpec.wrap(t[0], t[1], t[2], m.isField(), m.getFieldOpcode(),
+                            m.getOrdinal());
+                    default -> {
+                        List<PointSpec.Local> locals = locals(m);
+                        yield m.isField()
+                                ? PointSpec.injectField(t[0], t[1], t[2], m.getFieldOpcode(), m.isShiftAfter(),
+                                m.getOrdinal(), m.isCancellable(), locals)
+                                : PointSpec.inject(t[0], t[1], t[2], m.isShiftAfter(), m.getOrdinal(),
+                                m.isCancellable(), locals);
+                    }
+                };
             }
             case MODIFY_VARIABLE -> PointSpec.modifyVariable(m.getLocalIndex(), m.isLocalLoad(),
                     m.getHandlerMethod().getParameterTypes()[0].descriptorString(), m.getOrdinal());
             case MODIFY_RETURN_VALUE -> PointSpec.modifyReturn(m.getOrdinal());
+            case MODIFY_CONSTANT -> PointSpec.modifyConstant(m.getConstant(),
+                    m.getHandlerMethod().getReturnType().descriptorString(), m.getOrdinal());
             default -> throw new IllegalArgumentException(m.getType().toString());
         };
     }
 
+    /** {@code @Local} parameters of an inject handler: slot + the parameter's type descriptor. */
+    private static List<PointSpec.Local> locals(MixinMethod m) {
+        int[] slots = m.getLocalSlots();
+        Class<?>[] params = m.getHandlerMethod().getParameterTypes();
+        int first = m.callbackIndex() + 1;
+        List<PointSpec.Local> locals = new ArrayList<>();
+        for (int i = 0; i < slots.length; i++) {
+            locals.add(new PointSpec.Local(slots[i], params[first + i].descriptorString()));
+        }
+        return locals;
+    }
+
     private static void checkPointHandler(MixinMethod m, List<Method> methods, PointSpec spec, String who) {
         Method handler = m.getHandlerMethod();
+        if ((m.getType() == MixinMethod.Type.REDIRECT || m.getType() == MixinMethod.Type.WRAP_OPERATION) && m.isField()) {
+            checkFieldHandler(m, spec, who);
+            return;
+        }
         switch (m.getType()) {
-            case INJECT_INVOKE -> checkInjectParams(handler, methods, who);
+            case INJECT_INVOKE -> {
+                checkInjectParams(handler, m.callbackIndex(), methods, who);
+                for (Method target : methods) {
+                    int firstFree = Modifier.isStatic(target.getModifiers()) ? 0 : 1;
+                    for (Class<?> p : target.getParameterTypes()) firstFree += p == long.class || p == double.class ? 2 : 1;
+                    for (int slot : m.getLocalSlots()) {
+                        if (slot < firstFree) {
+                            throw new HookTargetException(who + ": @Local(index = " + slot + ") is a parameter slot of "
+                                    + MethodSelector.pretty(target) + " (locals start at slot " + firstFree
+                                    + "); declare the target's parameters before the CallbackInfo instead");
+                        }
+                    }
+                }
+            }
+            case WRAP_OPERATION -> {
+                if (spec.invokeDesc() == null) return;
+                var call = net.bytebuddy.jar.asm.Type.getMethodType(spec.invokeDesc());
+                int args = call.getArgumentTypes().length;
+                int count = handler.getParameterCount() - 1;
+                if (count != args && count != args + 1) {
+                    throw new HookTargetException(who + ": @WrapOperation handler for " + spec.invokeName()
+                            + spec.invokeDesc() + " must take (receiver, " + args + " argument(s), Operation) for an "
+                            + "instance call, or (" + args + " argument(s), Operation) for a static call");
+                }
+            }
             case MODIFY_RETURN_VALUE -> {
                 for (Method target : methods) {
                     if (target.getReturnType() != handler.getReturnType()) {
@@ -308,11 +433,43 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         }
     }
 
+    /** Field Redirect / WrapOperation: the value type must match the field's type (when the target names it). */
+    private static void checkFieldHandler(MixinMethod m, PointSpec spec, String who) {
+        if (spec.invokeDesc() == null) return;
+        Method handler = m.getHandlerMethod();
+        boolean put = spec.fieldOpcode() == HookDispatcherOpcodes.PUTFIELD
+                || spec.fieldOpcode() == HookDispatcherOpcodes.PUTSTATIC;
+        String actual;
+        if (put) {
+            int valueIndex = spec.fieldOpcode() == HookDispatcherOpcodes.PUTFIELD ? 1 : 0;
+            actual = handler.getParameterTypes()[valueIndex].descriptorString();
+        } else {
+            actual = handler.getReturnType().descriptorString();
+        }
+        boolean primitive = spec.invokeDesc().length() == 1;
+        boolean ok = primitive ? actual.equals(spec.invokeDesc()) : actual.length() > 1;
+        if (!ok) {
+            throw new HookTargetException(who + ": the field " + spec.invokeName() + " has type " + spec.invokeDesc()
+                    + " but the handler " + (put ? "writes " : "returns ") + actual);
+        }
+    }
+
     /** Type the point handler's result must have (checked at runtime to protect the NMS code). */
     private static Class<?> expectedPointResult(MixinMethod m, List<Method> methods, PointSpec spec, Class<?> owner) {
         return switch (m.getType()) {
             case INJECT_INVOKE -> methods.getFirst().getReturnType(); // value used when cancelled
-            case REDIRECT -> {
+            case REDIRECT, WRAP_OPERATION -> {
+                if (m.isField()) {
+                    boolean put = spec.fieldOpcode() == HookDispatcherOpcodes.PUTFIELD
+                            || spec.fieldOpcode() == HookDispatcherOpcodes.PUTSTATIC;
+                    if (put) yield void.class;
+                    if (spec.invokeDesc() != null) {
+                        Class<?> resolved = classOf(net.bytebuddy.jar.asm.Type.getType(spec.invokeDesc()),
+                                owner.getClassLoader());
+                        if (resolved != null) yield resolved;
+                    }
+                    yield m.getHandlerMethod().getReturnType();
+                }
                 if (spec.invokeDesc() != null) {
                     Class<?> resolved = classOf(net.bytebuddy.jar.asm.Type.getMethodType(spec.invokeDesc())
                             .getReturnType(), owner.getClassLoader());
@@ -320,8 +477,15 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
                 }
                 yield m.getHandlerMethod().getReturnType();
             }
+            case MODIFY_CONSTANT -> m.getHandlerMethod().getReturnType();
             default -> m.getHandlerMethod().getParameterTypes()[0];
         };
+    }
+
+    /** JVM field opcodes (kept here so core does not depend on ASM's Opcodes for four constants). */
+    private static final class HookDispatcherOpcodes {
+        static final int PUTSTATIC = 179;
+        static final int PUTFIELD = 181;
     }
 
     private static Class<?> classOf(net.bytebuddy.jar.asm.Type type, ClassLoader loader) {
@@ -409,6 +573,13 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
                         methodSites.remove(ms.key);
                         dropped.add(ms);
                     }
+                } else if (site instanceof WrapSite ws) {
+                    ws.hooks.remove(def);
+                    ws.rebuild();
+                    if (ws.hooks.isEmpty()) {
+                        wrapSites.remove(ws.key);
+                        dropped.add(ws);
+                    }
                 } else if (site instanceof PointSite ps) {
                     dropped.add(ps);
                 }
@@ -440,6 +611,7 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
             registrations.clear();
             mixins.clear();
             methodSites.clear();
+            wrapSites.clear();
             siteOfHook.clear();
             rewriter.close();
             sites = new Site[0];
@@ -473,6 +645,8 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
             if (site instanceof MethodSite ms) {
                 ms.rebuild();
                 bridge.setFlags(ms.id, ms.flags());
+            } else if (site instanceof WrapSite ws) {
+                ws.rebuild();
             }
             return true;
         }
@@ -486,9 +660,66 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         return rewriter.plans().size();
     }
 
+    /** Instrumented classes, sorted by name. */
+    public List<Class<?>> instrumentedClasses() {
+        return rewriter.plans().keySet().stream().sorted(Comparator.comparing(Class::getName)).toList();
+    }
+
+    /**
+     * Original and instrumented bytecode of a class, for {@code /nmshook dump}.
+     *
+     * @return {original, transformed}, or null if the class is not instrumented
+     */
+    public byte[][] bytecode(Class<?> cls) {
+        return rewriter.bytecode(cls);
+    }
+
+    /** Logs the next {@code calls} calls of a hook in detail; false if there is no such hook. */
+    public boolean trace(int id, int calls) {
+        Optional<HookDefinition> hook = hook(id);
+        hook.ifPresent(h -> h.trace(calls));
+        return hook.isPresent();
+    }
+
+    /** When on, a Mixin that conflicts with a registered one is rejected instead of only logged. */
+    public void setStrictConflicts(boolean strict) {
+        this.strictConflicts = strict;
+    }
+
+    public boolean isStrictConflicts() {
+        return strictConflicts;
+    }
+
+    /**
+     * Current conflicts between registered hooks: competing Mixins ({@link ConflictDetector}) and methods with
+     * more than one active REPLACE / @Overwrite (only the first by priority runs).
+     */
+    public List<String> conflicts() {
+        synchronized (lock) {
+            List<String> result = new ArrayList<>();
+            Map<Class<?>, List<MixinDefinition>> byTarget = new LinkedHashMap<>();
+            mixins.values().forEach(d -> byTarget.computeIfAbsent(d.getTargetClass(), k -> new ArrayList<>()).add(d));
+            byTarget.values().forEach(list -> conflictDetector.detect(list)
+                    .forEach(c -> result.add(c.describe())));
+            for (MethodSite ms : methodSites.values()) {
+                HookDefinition[] replace = ms.replace;
+                if (replace.length > 1) {
+                    String line = "%s#%s — %d REPLACE hooks (%s); only #%d runs".formatted(ms.owner.getSimpleName(),
+                            ms.selector, replace.length, String.join(", ", Arrays.stream(replace)
+                                    .map(h -> "#" + h.getId() + " " + h.getSource()).toList()), replace[0].getId());
+                    if (result.stream().noneMatch(r -> r.startsWith(ms.owner.getSimpleName() + "#" + ms.selector + " "))) {
+                        result.add(line);
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
     private static HookDefinition hookIn(Site site, int id) {
         if (site instanceof PointSite ps) return ps.hook;
-        return ((MethodSite) site).hooks.stream().filter(h -> h.getId() == id).findFirst().orElseThrow();
+        List<HookDefinition> hooks = site instanceof WrapSite ws ? ws.hooks : ((MethodSite) site).hooks;
+        return hooks.stream().filter(h -> h.getId() == id).findFirst().orElseThrow();
     }
 
     // ==================================================================== dispatch (hot path)
@@ -512,6 +743,7 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         var ctx = new DefaultHookContext(ms.owner, ms.selector.name(), self, args, ms.parameterTypes);
         ctx.setReturnValue(returnValue);
         Object result = executor.runExit(ms.after, ctx);
+        if (ms.constructor) return null;
         if (result != returnValue && !ms.acceptsReturn(result, false)) {
             logger.warning("[NMSHook] AFTER hook set a return value of the wrong type (" + result + ") for "
                     + ms.owner.getSimpleName() + "#" + ms.selector + "; keeping the original");
@@ -520,9 +752,29 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         return result;
     }
 
+    /** @return the exception to throw, or {@code Object[]{returnValue}} to return normally */
+    @SuppressWarnings("unused") // via MethodHandle
+    private Object onThrow(int id, Object self, Object[] args, Throwable thrown) {
+        if (!(site(id) instanceof MethodSite ms)) return thrown;
+        var ctx = new DefaultHookContext(ms.owner, ms.selector.name(), self, args, ms.parameterTypes);
+        ctx.initThrown(thrown);
+        if (executor.runThrow(ms.thrown, ctx)) {
+            Object value = ctx.getReturnValue();
+            if (!ms.acceptsReturn(value, true)) {
+                logger.warning("[NMSHook] THROW hook returned a value of the wrong type (" + value + ") for "
+                        + ms.owner.getSimpleName() + "#" + ms.selector + "; using the default value");
+                value = null;
+            }
+            return new Object[]{value};
+        }
+        return ctx.getThrown();
+    }
+
     @SuppressWarnings("unused") // via MethodHandle
     private Object onPoint(int id, Object[] operands) {
-        if (!(site(id) instanceof PointSite ps)) return pass;
+        Site site = site(id);
+        if (site instanceof WrapSite ws) return onWrap(ws, operands);
+        if (!(site instanceof PointSite ps)) return pass;
         Object result = executor.runPoint(ps.hook, operands, pass);
         if (result == pass) return pass;
         if (ps.hook.getKind() == HookDefinition.Kind.INVOKE) {
@@ -541,6 +793,80 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
             return pass;
         }
         return result;
+    }
+
+    /**
+     * WrapOperation chain. Operands from the dispatcher: {@code [instruction operands..., this?, original]}.
+     * An exception thrown by the original instruction is returned as {@code Throwable[]{t}}, which the
+     * dispatcher rethrows, so it reaches the target method instead of being counted as a hook failure.
+     */
+    private Object onWrap(WrapSite ws, Object[] operands) {
+        MethodHandle original = (MethodHandle) operands[operands.length - 1];
+        int selfSlots = ws.outerStatic ? 0 : 1;
+        Object self = selfSlots == 1 ? operands[operands.length - 2] : null;
+        Object[] instructionOperands = Arrays.copyOf(operands, operands.length - 1 - selfSlots);
+        try {
+            return new WrapOperationChain(ws, ws.chain, 0, self, original).run(instructionOperands);
+        } catch (OriginalThrew e) {
+            return new Throwable[]{e.getCause()};
+        }
+    }
+
+    /** Carries an exception of the original instruction through the wrappers (never counted as a failure). */
+    private static final class OriginalThrew extends HookExecutor.PassThrough {
+        OriginalThrew(Throwable cause) {
+            super(cause);
+        }
+    }
+
+    /** One link of a WrapOperation chain: runs wrapper {@code index}, or the original past the last one. */
+    private final class WrapOperationChain implements Operation<Object> {
+        private final WrapSite site;
+        private final HookDefinition[] chain;
+        private final int index;
+        private final Object self;
+        private final MethodHandle original;
+
+        WrapOperationChain(WrapSite site, HookDefinition[] chain, int index, Object self, MethodHandle original) {
+            this.site = site;
+            this.chain = chain;
+            this.index = index;
+            this.self = self;
+            this.original = original;
+        }
+
+        @Override
+        public Object call(Object... operands) {
+            if (operands == null || operands.length != site.operandCount) {
+                throw new IllegalArgumentException("Operation.call expects " + site.operandCount + " operand(s) for "
+                        + site.spec.describe() + ", got " + (operands == null ? 0 : operands.length));
+            }
+            return run(operands.clone());
+        }
+
+        Object run(Object[] operands) {
+            if (index >= chain.length) {
+                try {
+                    return original.invokeWithArguments(operands);
+                } catch (Throwable t) {
+                    throw new OriginalThrew(t);
+                }
+            }
+            HookDefinition hook = chain[index];
+            var next = new WrapOperationChain(site, chain, index + 1, self, original);
+            Object[] handlerOperands = Arrays.copyOf(operands, operands.length + (site.outerStatic ? 1 : 2));
+            handlerOperands[operands.length] = next;
+            if (!site.outerStatic) handlerOperands[operands.length + 1] = self;
+            Object result = executor.runPoint(hook, handlerOperands, pass);
+            if (result == pass) return next.run(operands); // disabled or failed: skip this wrapper
+            if (!Types.isAssignable(site.expectedResult, result)) {
+                executor.reportFailure(hook, new ClassCastException("wrapper returned "
+                        + (result == null ? "null" : result.getClass().getName()) + ", expected "
+                        + site.expectedResult.getName()));
+                return next.run(operands);
+            }
+            return result;
+        }
     }
 
     private Site site(int id) {
@@ -564,13 +890,21 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         siteOfHook.put(site.hook.getId(), site);
     }
 
+    /** Must hold {@link #lock}. */
+    private void attachWrap(WrapSite site, HookDefinition def) {
+        site.hooks.add(def);
+        site.rebuild();
+        siteOfHook.put(def.getId(), site);
+    }
+
     /** Collects new sites of one registration and commits their instrumentation in one retransform per class. */
     private final class Batch {
         private final Map<Class<?>, ClassPlan> plans = new LinkedHashMap<>();
         private final List<Site> newSites = new ArrayList<>();
         private final Map<String, MethodSite> pendingMethodSites = new HashMap<>();
+        private final Map<String, WrapSite> pendingWrapSites = new HashMap<>();
 
-        MethodSite methodSite(Class<?> owner, MethodSelector selector, List<Method> methods) {
+        MethodSite methodSite(Class<?> owner, MethodSelector selector, List<? extends Executable> methods) {
             String key = owner.getName() + "@" + System.identityHashCode(owner.getClassLoader()) + "#" + selector.key();
             MethodSite existing = methodSites.get(key);
             if (existing == null) existing = pendingMethodSites.get(key);
@@ -585,6 +919,29 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         PointSite pointSite(Class<?> owner, MethodSelector selector, List<Method> methods, PointSpec spec,
                             HookDefinition hook, Class<?> expectedResult, boolean outerStatic) {
             PointSite site = new PointSite(nextSiteId++, owner, selector, methods, hook, expectedResult);
+            newSites.add(site);
+            plans.put(owner, plan(owner).withPoint(new ClassPlan.PointEntry(site.id, selector, spec)));
+            return site;
+        }
+
+        /** Wrappers of the same instruction (same selector and spec) share one site and one rewrite. */
+        WrapSite wrapSite(Class<?> owner, MethodSelector selector, List<Method> methods, PointSpec spec,
+                          Class<?> expectedResult, boolean outerStatic, int operandCount) {
+            String key = owner.getName() + "@" + System.identityHashCode(owner.getClassLoader()) + "#"
+                    + selector.key() + "@" + spec;
+            WrapSite existing = wrapSites.get(key);
+            if (existing == null) existing = pendingWrapSites.get(key);
+            if (existing != null) {
+                if (existing.operandCount != operandCount) {
+                    throw new HookTargetException("@WrapOperation of " + spec.describe() + " takes "
+                            + existing.operandCount + " operand(s) in the already registered wrapper(s) but "
+                            + operandCount + " here");
+                }
+                return existing;
+            }
+            WrapSite site = new WrapSite(nextSiteId++, owner, selector, methods, spec, expectedResult, outerStatic,
+                    operandCount, key);
+            pendingWrapSites.put(key, site);
             newSites.add(site);
             plans.put(owner, plan(owner).withPoint(new ClassPlan.PointEntry(site.id, selector, spec)));
             return site;
@@ -611,6 +968,7 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
                 throw e;
             }
             methodSites.putAll(pendingMethodSites);
+            wrapSites.putAll(pendingWrapSites);
         }
     }
 
@@ -618,9 +976,9 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         final int id;
         final Class<?> owner;
         final MethodSelector selector;
-        final List<Method> methods;
+        final List<? extends Executable> methods;
 
-        Site(int id, Class<?> owner, MethodSelector selector, List<Method> methods) {
+        Site(int id, Class<?> owner, MethodSelector selector, List<? extends Executable> methods) {
             this.id = id;
             this.owner = owner;
             this.selector = selector;
@@ -629,6 +987,8 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
     }
 
     private static final HookDefinition[] NONE = new HookDefinition[0];
+    private static final Comparator<HookDefinition> ORDER = Comparator.comparing(HookDefinition::getPriority)
+            .thenComparingInt(HookDefinition::getId);
 
     private static final class MethodSite extends Site {
         final String key;
@@ -636,28 +996,31 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         /** Parameter types if the selector resolves to one overload (for setArg validation). */
         final Class<?>[] parameterTypes;
         final boolean anyPrimitiveReturn;
+        final boolean constructor;
         volatile HookDefinition[] replace = NONE;
         volatile HookDefinition[] before = NONE;
         volatile HookDefinition[] after = NONE;
+        volatile HookDefinition[] thrown = NONE;
 
-        MethodSite(int id, Class<?> owner, MethodSelector selector, List<Method> methods, String key) {
+        MethodSite(int id, Class<?> owner, MethodSelector selector, List<? extends Executable> methods, String key) {
             super(id, owner, selector, methods);
             this.key = key;
             this.parameterTypes = methods.size() == 1 ? methods.getFirst().getParameterTypes() : null;
+            this.constructor = selector.isConstructor();
             this.anyPrimitiveReturn = methods.stream()
-                    .anyMatch(m -> m.getReturnType().isPrimitive() && m.getReturnType() != void.class);
+                    .anyMatch(m -> m instanceof Method method && method.getReturnType().isPrimitive()
+                            && method.getReturnType() != void.class);
         }
 
         void rebuild() {
-            Comparator<HookDefinition> order = Comparator.comparing(HookDefinition::getPriority)
-                    .thenComparingInt(HookDefinition::getId);
-            replace = select(HookDefinition.Kind.REPLACE, order);
-            before = select(HookDefinition.Kind.BEFORE, order);
-            after = select(HookDefinition.Kind.AFTER, order);
+            replace = select(HookDefinition.Kind.REPLACE);
+            before = select(HookDefinition.Kind.BEFORE);
+            after = select(HookDefinition.Kind.AFTER);
+            thrown = select(HookDefinition.Kind.THROW);
         }
 
-        private HookDefinition[] select(HookDefinition.Kind kind, Comparator<HookDefinition> order) {
-            return hooks.stream().filter(h -> h.getKind() == kind && h.isEnabled()).sorted(order)
+        private HookDefinition[] select(HookDefinition.Kind kind) {
+            return hooks.stream().filter(h -> h.getKind() == kind && h.isEnabled()).sorted(ORDER)
                     .toArray(HookDefinition[]::new);
         }
 
@@ -665,13 +1028,15 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
             int f = 0;
             if (replace.length > 0 || before.length > 0) f |= HookDispatcher.FLAG_ENTER;
             if (after.length > 0) f |= HookDispatcher.FLAG_EXIT;
+            if (thrown.length > 0) f |= HookDispatcher.FLAG_THROW;
             return f;
         }
 
         /** Whether {@code value} may be returned from every overload this site covers. */
         boolean acceptsReturn(Object value, boolean nullMeansDefault) {
             if (value == null) return nullMeansDefault || !anyPrimitiveReturn;
-            for (Method m : methods) {
+            for (Executable e : methods) {
+                if (!(e instanceof Method m)) continue;
                 Class<?> r = m.getReturnType();
                 if (r != void.class && !Types.isAssignable(r, value)) return false;
             }
@@ -689,6 +1054,33 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
             this.hook = hook;
             this.expectedResult = expectedResult;
         }
+    }
+
+    /** All WrapOperations of one instruction; {@link #chain} is the enabled ones, outermost first. */
+    private static final class WrapSite extends Site {
+        final String key;
+        final PointSpec spec;
+        final Class<?> expectedResult;
+        final boolean outerStatic;
+        /** Operands {@code Operation.call} takes: receiver? + call arguments / field value. */
+        final int operandCount;
+        final List<HookDefinition> hooks = new ArrayList<>();
+        volatile HookDefinition[] chain = NONE;
+
+        WrapSite(int id, Class<?> owner, MethodSelector selector, List<Method> methods, PointSpec spec,
+                 Class<?> expectedResult, boolean outerStatic, int operandCount, String key) {
+            super(id, owner, selector, methods);
+            this.key = key;
+            this.spec = spec;
+            this.expectedResult = expectedResult;
+            this.outerStatic = outerStatic;
+            this.operandCount = operandCount;
+        }
+
+        void rebuild() {
+            chain = hooks.stream().filter(HookDefinition::isEnabled).sorted(ORDER).toArray(HookDefinition[]::new);
+        }
+
     }
 
     private final class Handle implements HookHandle {

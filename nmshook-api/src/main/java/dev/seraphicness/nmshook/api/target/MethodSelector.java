@@ -1,5 +1,7 @@
 package dev.seraphicness.nmshook.api.target;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -17,6 +19,9 @@ import java.util.Objects;
  *       — overloads with exactly these parameters (any return type)</li>
  *   <li>{@code "hurtServer(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z"}
  *       — the exact JVM descriptor</li>
+ *   <li>{@code "hurt|hurtServer"} — name alternatives: the first name that exists on the target class is used
+ *       (for methods renamed between Minecraft versions); a descriptor applies to every alternative</li>
+ *   <li>{@code "<init>"} — constructors (only AFTER / TAIL hooks)</li>
  * </ul>
  *
  * @param name       method name
@@ -61,6 +66,33 @@ public record MethodSelector(String name, String descriptor) {
         return parameterDescriptor(method.getParameterTypes()) + method.getReturnType().descriptorString();
     }
 
+    /** JVM descriptor of a method or constructor ({@code (...)V} for constructors). */
+    public static String descriptorOf(Executable executable) {
+        return executable instanceof Method m ? descriptorOf(m)
+                : parameterDescriptor(executable.getParameterTypes()) + "V";
+    }
+
+    /** Name alternatives ({@code "a|b"} → [a, b]); a single-element list for a plain name. */
+    public List<String> alternatives() {
+        return name.indexOf('|') < 0 ? List.of(name) : Arrays.stream(name.split("\\|"))
+                .map(String::trim).filter(n -> !n.isEmpty()).toList();
+    }
+
+    /** True if the name lists alternatives ({@code "a|b"}). */
+    public boolean hasAlternatives() {
+        return name.indexOf('|') >= 0;
+    }
+
+    /** Same descriptor, other name. */
+    public MethodSelector withName(String newName) {
+        return new MethodSelector(newName, descriptor);
+    }
+
+    /** True if this selects constructors. */
+    public boolean isConstructor() {
+        return name.equals("<init>");
+    }
+
     public boolean hasDescriptor() {
         return descriptor != null;
     }
@@ -79,6 +111,18 @@ public record MethodSelector(String name, String descriptor) {
 
     public boolean matches(Method method) {
         return matches(method.getName(), descriptorOf(method));
+    }
+
+    /** Constructors declared on {@code owner} that this selector matches ({@code "<init>"} only). */
+    public List<Constructor<?>> findConstructors(Class<?> owner) {
+        List<Constructor<?>> result = new ArrayList<>();
+        if (!isConstructor()) return result;
+        for (Constructor<?> c : owner.getDeclaredConstructors()) {
+            if (c.isSynthetic()) continue;
+            if (matches("<init>", descriptorOf(c))) result.add(c);
+        }
+        result.sort((a, b) -> descriptorOf(a).compareTo(descriptorOf(b)));
+        return result;
     }
 
     /** Methods declared directly on {@code owner} that this selector matches (no bridges/synthetics). */
@@ -103,10 +147,10 @@ public record MethodSelector(String name, String descriptor) {
     }
 
     /** Human-readable signature of a method, e.g. {@code hurtServer(ServerLevel, DamageSource, float) -> boolean}. */
-    public static String pretty(Method m) {
-        StringBuilder sb = new StringBuilder(m.getName()).append('(');
+    public static String pretty(Executable m) {
+        StringBuilder sb = new StringBuilder(m instanceof Method ? m.getName() : "<init>").append('(');
         sb.append(String.join(", ", Arrays.stream(m.getParameterTypes()).map(Class::getSimpleName).toList()));
-        sb.append(") -> ").append(m.getReturnType().getSimpleName());
+        sb.append(") -> ").append(m instanceof Method method ? method.getReturnType().getSimpleName() : "void");
         if (Modifier.isStatic(m.getModifiers())) sb.append(" [static]");
         return sb.toString();
     }

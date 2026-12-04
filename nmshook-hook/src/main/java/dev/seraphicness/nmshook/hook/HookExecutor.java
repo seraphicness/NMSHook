@@ -19,7 +19,10 @@ import java.util.logging.Logger;
  * </ul>
  *
  * <p>Execution order for a method: REPLACE (first enabled one) → BEFORE (priority order, may cancel)
- * → original → AFTER (priority order, may change the return value).
+ * → original → AFTER (priority order, may change the return value), or THROW if the original threw.
+ *
+ * <p>Tracing ({@code /nmshook trace}): a traced call is logged with its arguments, return value and
+ * outcome. The check is one volatile read per call.
  */
 public final class HookExecutor {
 
@@ -82,6 +85,25 @@ public final class HookExecutor {
     }
 
     /**
+     * Runs THROW hooks (priority order). A cancellable hook that calls {@code cancel()} swallows the exception;
+     * the remaining hooks are skipped.
+     *
+     * @return true if the exception was swallowed (return {@code ctx.getReturnValue()} instead);
+     *         otherwise throw {@code ctx.getThrown()}
+     */
+    public boolean runThrow(HookDefinition[] hooks, DefaultHookContext ctx) {
+        for (HookDefinition hook : hooks) {
+            if (!hook.isEnabled()) continue;
+            boolean ok = invoke(hook, ctx);
+            if (ctx.isCancelled()) {
+                if (ok && hook.isCancellable()) return true;
+                ctx.clearCancelled();
+            }
+        }
+        return false;
+    }
+
+    /**
      * Runs a point handler.
      *
      * @return the handler result, or {@code pass} if the hook is disabled or failed
@@ -89,16 +111,40 @@ public final class HookExecutor {
     public Object runPoint(HookDefinition hook, Object[] operands, Object pass) {
         if (!hook.isEnabled()) return pass;
         boolean timed = NMSHookDebug.isProfiling();
+        boolean traced = hook.takeTrace();
+        Object[] tracedOperands = traced ? operands.clone() : null;
         long start = timed ? System.nanoTime() : 0;
+        Object result = pass;
+        Throwable failure = null;
         try {
-            Object result = hook.getPointHandler().handle(operands);
+            result = hook.getPointHandler().handle(operands);
             hook.recordSuccess();
             return result;
+        } catch (PassThrough p) {
+            throw p;
         } catch (Throwable t) {
+            failure = t;
             onFailure(hook, t);
             return pass;
         } finally {
             hook.recordCall(timed ? System.nanoTime() - start : 0);
+            if (traced) {
+                logger.info("[Trace] " + hook + " operands=" + Trace.format(tracedOperands)
+                        + (failure != null ? " threw " + unwrap(failure)
+                        : " -> " + (result == pass ? "(default)" : Trace.format(result))));
+            }
+        }
+    }
+
+    /**
+     * An exception that is not the handler's fault (e.g. thrown by the original instruction a WrapOperation
+     * called) and must propagate through {@link #runPoint} unchanged instead of being counted as a failure.
+     */
+    public static class PassThrough extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        protected PassThrough(Throwable cause) {
+            super(null, cause, false, false);
         }
     }
 
@@ -110,16 +156,29 @@ public final class HookExecutor {
     /** @return true if the listener completed normally */
     private boolean invoke(HookDefinition hook, DefaultHookContext ctx) {
         boolean timed = NMSHookDebug.isProfiling();
+        boolean traced = hook.takeTrace();
+        String before = traced ? Trace.format(ctx.getArgs()) : null;
         long start = timed ? System.nanoTime() : 0;
+        Throwable failure = null;
         try {
             hook.getListener().onHook(ctx);
             hook.recordSuccess();
             return true;
         } catch (Throwable t) {
+            failure = t;
             onFailure(hook, t);
             return false;
         } finally {
             hook.recordCall(timed ? System.nanoTime() - start : 0);
+            if (traced) {
+                String after = Trace.format(ctx.getArgs());
+                logger.info("[Trace] " + hook + " self=" + Trace.format(ctx.getInstance()) + " args=" + before
+                        + (after.equals(before) ? "" : " -> " + after)
+                        + (ctx.getThrown() != null ? " thrown=" + ctx.getThrown() : "")
+                        + (hook.getKind() != HookDefinition.Kind.BEFORE ? " return=" + Trace.format(ctx.getReturnValue()) : "")
+                        + (ctx.isCancelled() ? " CANCELLED" : "")
+                        + (failure != null ? " threw " + unwrap(failure) : ""));
+            }
         }
     }
 

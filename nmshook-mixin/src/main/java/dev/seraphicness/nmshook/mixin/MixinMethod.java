@@ -17,11 +17,14 @@ public final class MixinMethod {
         MODIFY_ARG,
         REDIRECT,
         MODIFY_VARIABLE,
-        MODIFY_RETURN_VALUE;
+        MODIFY_RETURN_VALUE,
+        MODIFY_CONSTANT,
+        WRAP_OPERATION;
 
         /** Implemented by rewriting instructions inside the method (vs. method entry/exit advice). */
         public boolean isPoint() {
-            return this == INJECT_INVOKE || this == REDIRECT || this == MODIFY_VARIABLE || this == MODIFY_RETURN_VALUE;
+            return this == INJECT_INVOKE || this == REDIRECT || this == MODIFY_VARIABLE || this == MODIFY_RETURN_VALUE
+                    || this == MODIFY_CONSTANT || this == WRAP_OPERATION;
         }
     }
 
@@ -35,6 +38,14 @@ public final class MixinMethod {
     private final int ordinal;
     private final int localIndex;
     private final boolean localLoad;
+    /** The instruction target is a field ({@code @At("FIELD")}) rather than a call. */
+    private boolean field;
+    /** FIELD: JVM opcode to match, -1 = any. */
+    private int fieldOpcode = -1;
+    /** MODIFY_CONSTANT: the constant. */
+    private Object constant;
+    /** INJECT_INVOKE: slots of {@code @Local} parameters (after the CallbackInfo), in parameter order. */
+    private int[] localSlots = new int[0];
 
     private MixinMethod(Method handlerMethod, Type type, MethodSelector target, boolean cancellable, int argIndex,
                         String invokeTarget, boolean shiftAfter, int ordinal, int localIndex, boolean localLoad) {
@@ -67,6 +78,40 @@ public final class MixinMethod {
 
     public static MixinMethod returnValue(Method handler, MethodSelector target, int ordinal) {
         return new MixinMethod(handler, Type.MODIFY_RETURN_VALUE, target, false, -1, null, false, ordinal, -1, false);
+    }
+
+    /** Field instruction target ({@code @At("FIELD")}) for INJECT_INVOKE / REDIRECT / WRAP_OPERATION. */
+    public static MixinMethod field(Method handler, Type type, MethodSelector target, boolean cancellable,
+                                    String fieldTarget, int opcode, boolean shiftAfter, int ordinal) {
+        MixinMethod m = new MixinMethod(handler, type, target, cancellable, -1, fieldTarget, shiftAfter, ordinal, -1, false);
+        m.field = true;
+        m.fieldOpcode = opcode;
+        return m;
+    }
+
+    public static MixinMethod constant(Method handler, MethodSelector target, Object constant, int ordinal) {
+        MixinMethod m = new MixinMethod(handler, Type.MODIFY_CONSTANT, target, false, -1, null, false, ordinal, -1, false);
+        m.constant = constant;
+        return m;
+    }
+
+    MixinMethod withLocals(int[] slots) {
+        this.localSlots = slots.clone();
+        return this;
+    }
+
+    public boolean isField() { return field; }
+    public int getFieldOpcode() { return fieldOpcode; }
+    public Object getConstant() { return constant; }
+    public int[] getLocalSlots() { return localSlots.clone(); }
+
+    /** Index of the CallbackInfo parameter of an @Inject handler, or -1. */
+    public int callbackIndex() {
+        Class<?>[] params = handlerMethod.getParameterTypes();
+        for (int i = 0; i < params.length; i++) {
+            if (dev.seraphicness.nmshook.api.callback.CallbackInfo.class.isAssignableFrom(params[i])) return i;
+        }
+        return -1;
     }
 
     public Method getHandlerMethod() { return handlerMethod; }

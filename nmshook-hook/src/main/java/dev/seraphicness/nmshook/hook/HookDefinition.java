@@ -13,8 +13,14 @@ import java.util.concurrent.atomic.LongAdder;
 public final class HookDefinition {
 
     public enum Kind {
-        BEFORE, AFTER, REPLACE,
-        INVOKE, REDIRECT, MODIFY_VARIABLE, MODIFY_RETURN;
+        BEFORE, AFTER, REPLACE, THROW,
+        /** @Inject at an INVOKE or FIELD instruction. */
+        INVOKE,
+        /** @Redirect of a call or field access. */
+        REDIRECT,
+        MODIFY_VARIABLE, MODIFY_RETURN, MODIFY_CONSTANT,
+        /** @WrapOperation: chained around a call or field access. */
+        WRAP;
 
         public boolean isPoint() {
             return ordinal() >= INVOKE.ordinal();
@@ -40,14 +46,15 @@ public final class HookDefinition {
     private volatile boolean enabled = true;
     private volatile String disabledReason;
     /*
-     * Plain fields on purpose: this is updated on every hooked call, and an atomic increment would cost
-     * more than the dispatch itself. Under heavy multi-threading (Folia) a few increments may be lost;
-     * the numbers are diagnostics, not accounting.
+     * LongAdder: exact under concurrent region threads (Folia) and, unlike a single AtomicLong, without
+     * contention between threads (each contending thread gets its own cell).
      */
-    private long calls;
+    private final LongAdder calls = new LongAdder();
     private final LongAdder nanos = new LongAdder();
     private final LongAdder failures = new LongAdder();
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
+    /** Remaining calls to log in detail ({@code /nmshook trace}); 0 = off. */
+    private final AtomicInteger traceRemaining = new AtomicInteger();
 
     private HookDefinition(Object owner, ClassLoader sourceLoader, Class<?> targetClass, MethodSelector selector,
                            Kind kind, boolean cancellable, HookPriority priority, HookListener listener,
@@ -121,19 +128,19 @@ public final class HookDefinition {
         this.enabled = true;
     }
 
-    public long getCalls() { return calls; }
+    public long getCalls() { return calls.sum(); }
     public long getTotalNanos() { return nanos.sum(); }
     public long getFailures() { return failures.sum(); }
     public int getConsecutiveFailures() { return consecutiveFailures.get(); }
 
     public void resetStats() {
-        calls = 0;
+        calls.reset();
         nanos.reset();
         failures.reset();
     }
 
     void recordCall(long elapsedNanos) {
-        calls++;
+        calls.increment();
         if (elapsedNanos > 0) nanos.add(elapsedNanos);
     }
 
@@ -145,6 +152,23 @@ public final class HookDefinition {
     int recordFailure() {
         failures.increment();
         return consecutiveFailures.incrementAndGet();
+    }
+
+    // ---------------------------------------------------------------- tracing
+
+    /** Logs the next {@code count} calls of this hook in detail (0 stops tracing). */
+    public void trace(int count) {
+        traceRemaining.set(Math.max(0, count));
+    }
+
+    public int getTraceRemaining() {
+        return traceRemaining.get();
+    }
+
+    /** @return true if this call should be traced (consumes one traced call) */
+    boolean takeTrace() {
+        if (traceRemaining.get() <= 0) return false;
+        return traceRemaining.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0;
     }
 
     @Override

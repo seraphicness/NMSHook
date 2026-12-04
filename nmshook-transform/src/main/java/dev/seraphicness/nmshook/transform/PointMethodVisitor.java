@@ -15,8 +15,15 @@ import java.util.List;
  * <p>Every rewrite is an {@code invokedynamic} that is stack-neutral with respect to the original code:
  * <ul>
  *   <li>INVOKE inject: loads the method's parameters (+ {@code this}) and calls {@code (P..., Self)V}</li>
- *   <li>Redirect: replaces {@code invokeX owner.name(A...)R} with {@code indy (Owner?, A..., Self?)R}</li>
- *   <li>ModifyVariable / ModifyReturnValue: value on the stack goes through {@code indy (T, Self?)T}</li>
+ *   <li>INVOKE/FIELD inject: loads the method's parameters, captured locals (+ {@code this}) and calls
+ *       {@code (P..., L..., Self)V}</li>
+ *   <li>Redirect / WrapOperation of a call: replaces {@code invokeX owner.name(A...)R} with
+ *       {@code indy (Owner?, A..., Self?)R}</li>
+ *   <li>Redirect / WrapOperation of a field: {@code GETFIELD} → {@code indy (Owner, Self?)T},
+ *       {@code PUTFIELD} → {@code indy (Owner, T, Self?)V}, {@code GETSTATIC} → {@code indy (Self?)T},
+ *       {@code PUTSTATIC} → {@code indy (T, Self?)V}</li>
+ *   <li>ModifyVariable / ModifyReturnValue / ModifyConstant: value on the stack goes through
+ *       {@code indy (T, Self?)T}</li>
  * </ul>
  * No branches are inserted, so existing stack map frames stay valid (only max stack grows, which the
  * writer recomputes with {@code COMPUTE_MAXS}).
@@ -37,6 +44,11 @@ final class PointMethodVisitor extends MethodVisitor {
             "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;II"
                     + "Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/CallSite;", false);
 
+    private static final Handle BOOTSTRAP_WRAP = new Handle(Opcodes.H_INVOKESTATIC, DISPATCHER,
+            "bootstrapWrap",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;II"
+                    + "Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/CallSite;", false);
+
     private final PointSpec spec;
     private final int id;
     private final boolean emit;
@@ -48,7 +60,7 @@ final class PointMethodVisitor extends MethodVisitor {
     private int occurrences;
     /** Occurrences that were (or would be) rewritten. */
     private int applied;
-    /** INVOKE kinds: every call seen in the method, for diagnostics. */
+    /** Instruction kinds: every call / field access / constant seen in the method, for diagnostics. */
     private final List<String> seenCalls;
 
     PointMethodVisitor(MethodVisitor delegate, PointSpec spec, int id, boolean emit,
@@ -91,8 +103,7 @@ final class PointMethodVisitor extends MethodVisitor {
 
     @Override
     public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
-        boolean invokeKind = spec.kind() == HookDispatcher.KIND_INJECT || spec.kind() == HookDispatcher.KIND_REDIRECT;
-        if (!invokeKind) {
+        if (!spec.isInstructionTarget() || spec.field()) {
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
             return;
         }
@@ -106,7 +117,7 @@ final class PointMethodVisitor extends MethodVisitor {
             return;
         }
 
-        if (spec.kind() == HookDispatcher.KIND_REDIRECT) {
+        if (spec.kind() == HookDispatcher.KIND_REDIRECT || spec.kind() == HookDispatcher.KIND_WRAP) {
             emitRedirect(opcode, owner, name, descriptor, isInterface);
         } else if (spec.shiftAfter()) {
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
@@ -117,6 +128,51 @@ final class PointMethodVisitor extends MethodVisitor {
         }
     }
 
+    // ------------------------------------------------------------------ FIELD
+
+    @Override
+    public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+        if (!spec.isInstructionTarget() || !spec.field()) {
+            super.visitFieldInsn(opcode, owner, name, descriptor);
+            return;
+        }
+        if (seenCalls != null) seenCalls.add(PointSpec.opcodeName(opcode) + " " + owner + "." + name + ":" + descriptor);
+        boolean matches = owner.equals(spec.invokeOwner()) && name.equals(spec.invokeName())
+                && (spec.invokeDesc() == null || spec.invokeDesc().equals(descriptor))
+                && (spec.fieldOpcode() < 0 || spec.fieldOpcode() == opcode);
+        if (!matches || !selectOccurrence()) {
+            super.visitFieldInsn(opcode, owner, name, descriptor);
+            return;
+        }
+        if (spec.kind() == HookDispatcher.KIND_INJECT) {
+            if (spec.shiftAfter()) {
+                super.visitFieldInsn(opcode, owner, name, descriptor);
+                emitInject();
+            } else {
+                emitInject();
+                super.visitFieldInsn(opcode, owner, name, descriptor);
+            }
+            return;
+        }
+        StringBuilder desc = new StringBuilder("(");
+        boolean instance = opcode == Opcodes.GETFIELD || opcode == Opcodes.PUTFIELD;
+        boolean put = opcode == Opcodes.PUTFIELD || opcode == Opcodes.PUTSTATIC;
+        if (instance) desc.append('L').append(owner).append(';');
+        if (put) desc.append(descriptor);
+        pushSelf();
+        desc.append(selfSuffix()).append(')').append(put ? "V" : descriptor);
+        int tag = switch (opcode) {
+            case Opcodes.GETFIELD -> Opcodes.H_GETFIELD;
+            case Opcodes.PUTFIELD -> Opcodes.H_PUTFIELD;
+            case Opcodes.GETSTATIC -> Opcodes.H_GETSTATIC;
+            default -> Opcodes.H_PUTSTATIC;
+        };
+        Handle original = new Handle(tag, owner, name, descriptor, false);
+        super.visitInvokeDynamicInsn(INDY_NAME, desc.toString(),
+                spec.kind() == HookDispatcher.KIND_WRAP ? BOOTSTRAP_WRAP : BOOTSTRAP_REDIRECT,
+                id, isStatic ? 0 : 1, original);
+    }
+
     private void emitInject() {
         StringBuilder desc = new StringBuilder("(");
         int slot = isStatic ? 0 : 1;
@@ -124,6 +180,11 @@ final class PointMethodVisitor extends MethodVisitor {
             super.visitVarInsn(param.getOpcode(Opcodes.ILOAD), slot);
             slot += param.getSize();
             desc.append(param.getDescriptor());
+        }
+        for (PointSpec.Local local : spec.locals()) {
+            Type type = Type.getType(local.desc());
+            super.visitVarInsn(type.getOpcode(Opcodes.ILOAD), local.slot());
+            desc.append(local.desc());
         }
         pushSelf();
         desc.append(selfSuffix()).append(")V");
@@ -146,7 +207,8 @@ final class PointMethodVisitor extends MethodVisitor {
             default -> Opcodes.H_INVOKEVIRTUAL;
         };
         Handle original = new Handle(tag, owner, name, descriptor, isInterface);
-        super.visitInvokeDynamicInsn(INDY_NAME, desc.toString(), BOOTSTRAP_REDIRECT,
+        super.visitInvokeDynamicInsn(INDY_NAME, desc.toString(),
+                spec.kind() == HookDispatcher.KIND_WRAP ? BOOTSTRAP_WRAP : BOOTSTRAP_REDIRECT,
                 id, isStatic ? 0 : 1, original);
     }
 
@@ -196,6 +258,46 @@ final class PointMethodVisitor extends MethodVisitor {
             emitValueTransform(methodType.getReturnType().getDescriptor(), HookDispatcher.KIND_MODIFY_RETURN);
         }
         super.visitInsn(opcode);
+        if (spec.kind() == HookDispatcher.KIND_MODIFY_CONSTANT) {
+            Object value = switch (opcode) {
+                case Opcodes.ICONST_M1, Opcodes.ICONST_0, Opcodes.ICONST_1, Opcodes.ICONST_2, Opcodes.ICONST_3,
+                     Opcodes.ICONST_4, Opcodes.ICONST_5 -> opcode - Opcodes.ICONST_0;
+                case Opcodes.LCONST_0, Opcodes.LCONST_1 -> (long) (opcode - Opcodes.LCONST_0);
+                case Opcodes.FCONST_0, Opcodes.FCONST_1, Opcodes.FCONST_2 -> (float) (opcode - Opcodes.FCONST_0);
+                case Opcodes.DCONST_0, Opcodes.DCONST_1 -> (double) (opcode - Opcodes.DCONST_0);
+                default -> null;
+            };
+            if (value != null) constant(value);
+        }
+    }
+
+    // ------------------------------------------------------------------ MODIFY_CONSTANT
+
+    @Override
+    public void visitIntInsn(int opcode, int operand) {
+        super.visitIntInsn(opcode, operand);
+        if (spec.kind() == HookDispatcher.KIND_MODIFY_CONSTANT
+                && (opcode == Opcodes.BIPUSH || opcode == Opcodes.SIPUSH)) {
+            constant(operand);
+        }
+    }
+
+    @Override
+    public void visitLdcInsn(Object value) {
+        super.visitLdcInsn(value);
+        if (spec.kind() == HookDispatcher.KIND_MODIFY_CONSTANT
+                && (value instanceof Number || value instanceof String)) {
+            constant(value);
+        }
+    }
+
+    /** Called after a constant was pushed: rewrites it if it is the wanted one. */
+    private void constant(Object value) {
+        if (seenCalls != null) seenCalls.add(value instanceof String str ? '"' + str + '"'
+                : value + " (" + value.getClass().getSimpleName() + ")");
+        if (value.equals(spec.constant()) && selectOccurrence()) {
+            emitValueTransform(spec.valueDesc(), HookDispatcher.KIND_MODIFY_CONSTANT);
+        }
     }
 
     private void emitValueTransform(String valueDesc, int kind) {

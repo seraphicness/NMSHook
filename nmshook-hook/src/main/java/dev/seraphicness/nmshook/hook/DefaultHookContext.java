@@ -17,6 +17,7 @@ public final class DefaultHookContext implements HookContext {
     private final Class<?>[] parameterTypes;
     private boolean cancelled;
     private Object returnValue;
+    private Throwable thrown;
 
     /**
      * @param parameterTypes parameter types of the hooked method when known unambiguously (used to
@@ -80,6 +81,23 @@ public final class DefaultHookContext implements HookContext {
     @Override
     public Object getReturnValue() {
         return returnValue;
+    }
+
+    @Override
+    public Throwable getThrown() {
+        return thrown;
+    }
+
+    @Override
+    public void setThrown(Throwable thrown) {
+        if (this.thrown == null) throw new UnsupportedOperationException("setThrown is only available in THROW hooks");
+        if (thrown == null) throw new IllegalArgumentException("thrown must not be null; use cancel() to swallow it");
+        this.thrown = thrown;
+    }
+
+    /** Executor/engine: sets the exception of a THROW phase. */
+    public void initThrown(Throwable thrown) {
+        this.thrown = thrown;
     }
 
     @Override

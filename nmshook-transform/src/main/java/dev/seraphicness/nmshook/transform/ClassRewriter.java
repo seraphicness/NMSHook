@@ -55,7 +55,7 @@ public final class ClassRewriter {
 
     private static final Logger LOGGER = Logger.getLogger(ClassRewriter.class.getName());
     private static final String DISPATCHER_NAME = "dev.seraphicness.nmshook.transform.HookDispatcher";
-    private static final int EXPECTED_ABI = 3;
+    private static final int EXPECTED_ABI = 4;
 
     private final Instrumentation instrumentation;
     private final Map<Class<?>, ClassPlan> plans = new ConcurrentHashMap<>();
@@ -63,6 +63,11 @@ public final class ClassRewriter {
     private final ClassFileLocator adviceLocator;
     private final TypeDescription nmsAdvice;
     private final TypeDescription cancelCatchAdvice;
+    private final TypeDescription constructorAdvice;
+    /** Last bytes produced for each instrumented class (for {@code /nmshook dump}). */
+    private final Map<Class<?>, byte[]> transformed = new ConcurrentHashMap<>();
+    /** Original bytes of each instrumented class, as handed to the transformer. */
+    private final Map<Class<?>, byte[]> originals = new ConcurrentHashMap<>();
     private final ByteBuddy byteBuddy;
     private final ClassFileTransformer transformer;
     private final DispatcherBridge bridge;
@@ -79,6 +84,7 @@ public final class ClassRewriter {
         TypePool pool = TypePool.Default.of(adviceLocator);
         this.nmsAdvice = pool.describe(NMSAdvice.class.getName()).resolve();
         this.cancelCatchAdvice = pool.describe(CancelCatchAdvice.class.getName()).resolve();
+        this.constructorAdvice = pool.describe(ConstructorAdvice.class.getName()).resolve();
         this.bridge = injectDispatcher();
 
         // Retransformation-safe ByteBuddy: no new members, no type initializers, no validation of the
@@ -98,9 +104,16 @@ public final class ClassRewriter {
                                     byte[] classfileBuffer) {
                 if (classBeingRedefined == null) return null;
                 ClassPlan plan = plans.get(classBeingRedefined);
-                if (plan == null) return null;
+                if (plan == null) {
+                    transformed.remove(classBeingRedefined);
+                    originals.remove(classBeingRedefined);
+                    return null;
+                }
                 try {
-                    return rewrite(className, loader, classfileBuffer, plan);
+                    byte[] result = rewrite(className, loader, classfileBuffer, plan);
+                    originals.put(classBeingRedefined, classfileBuffer);
+                    transformed.put(classBeingRedefined, result);
+                    return result;
                 } catch (Throwable t) {
                     lastError.set(t);
                     return null;
@@ -120,6 +133,17 @@ public final class ClassRewriter {
 
     public Map<Class<?>, ClassPlan> plans() {
         return Map.copyOf(plans);
+    }
+
+    /**
+     * The original and the instrumented bytes of a class, or {@code null} if it is not instrumented.
+     *
+     * @return {original, transformed}
+     */
+    public byte[][] bytecode(Class<?> cls) {
+        byte[] original = originals.get(cls);
+        byte[] result = transformed.get(cls);
+        return original == null || result == null ? null : new byte[][]{original, result};
     }
 
     /**
@@ -163,6 +187,8 @@ public final class ClassRewriter {
         closed = true;
         List<Class<?>> classes = new ArrayList<>(plans.keySet());
         plans.clear();
+        transformed.clear();
+        originals.clear();
         instrumentation.removeTransformer(transformer);
         for (Class<?> cls : classes) {
             Throwable error = retransform(cls);
@@ -209,7 +235,7 @@ public final class ClassRewriter {
         for (ClassPlan.AdviceEntry entry : plan.advice()) {
             builder = builder.visit(Advice.withCustomMapping()
                     .bind(HookId.class, entry.id())
-                    .to(nmsAdvice, adviceLocator)
+                    .to(entry.method().isConstructor() ? constructorAdvice : nmsAdvice, adviceLocator)
                     .on(matcher(entry.method())));
         }
         for (MethodSelector selector : plan.cancelCatchers()) {
@@ -229,8 +255,9 @@ public final class ClassRewriter {
     }
 
     static ElementMatcher.Junction<MethodDescription> matcher(MethodSelector selector) {
-        ElementMatcher.Junction<MethodDescription> m = ElementMatchers.<MethodDescription>isMethod()
-                .and(ElementMatchers.named(selector.name()))
+        ElementMatcher.Junction<MethodDescription> m = (selector.isConstructor()
+                ? ElementMatchers.<MethodDescription>isConstructor()
+                : ElementMatchers.<MethodDescription>isMethod().and(ElementMatchers.named(selector.name())))
                 .and(ElementMatchers.not(ElementMatchers.isAbstract()))
                 .and(ElementMatchers.not(ElementMatchers.isNative()))
                 .and(ElementMatchers.not(ElementMatchers.isBridge()));
