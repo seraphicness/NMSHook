@@ -3,4 +3,4 @@
 jdk:
   - openjdk21
 install:
-  - ./gradlew :nmshook-api:publishToMavenLocal -x test --no-daemon
+  - ./gradlew :nmshook-api:publishToMavenLocal :nmshook-processor:publishToMavenLocal -x test --no-daemon

@@ -21,4 +21,5 @@ include(
     "nmshook-resolver",
     "nmshook-core",
     "nmshook-plugin",
+    "nmshook-processor",
 )
