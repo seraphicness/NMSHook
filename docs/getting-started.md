@@ -142,6 +142,20 @@ try {
 ## 5. Check that it works
 
 Run `/nmshook list` on the server. Your hook appears with its id, owner and a call counter.
+`/nmshook trace <id>` logs the next calls with their arguments and return values.
+
+## 6. Optional: compile-time checks
+
+The annotation processor checks `@NMSMixin` classes while you compile (method names, handler signatures,
+`@Shadow` members) and reports mistakes as compiler errors with suggestions:
+
+```kotlin
+dependencies {
+    annotationProcessor("com.github.seraphicness.NMSHook:nmshook-processor:TAG")
+}
+```
+
+A complete plugin with this setup is in [`examples/example-plugin`](../examples/example-plugin).
 
 ## Next steps
 

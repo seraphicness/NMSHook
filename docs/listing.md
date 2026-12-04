@@ -38,15 +38,16 @@ NMSHookLib.hook().owner(this).target(ServerPlayer.class).method("hurtServer")
 
 **Features**
 
-- `@Inject` (HEAD / TAIL / INVOKE), `@Overwrite`, `@ModifyArg`, `@Redirect`, `@ModifyVariable`,
-  `@ModifyReturnValue`, `@Shadow` fields and methods
-- Lambda API with BEFORE / AFTER / REPLACE hooks
+- `@Inject` (HEAD / TAIL / INVOKE / FIELD, `@Local`), `@Overwrite`, `@ModifyArg`, `@Redirect`,
+  `@WrapOperation` (chainable), `@ModifyConstant`, `@ModifyVariable`, `@ModifyReturnValue`, `@Shadow`
+- Lambda API with BEFORE / AFTER / REPLACE / THROW hooks, constructor hooks and filters
+- Optional annotation processor: mistakes become compiler errors
 - Pick exact overloads by descriptor or parameter types
 - Mistakes are reported at startup with suggestions ("Did you mean: hurtServer?")
 - Hooks are removed automatically when your plugin is disabled; the original code is restored
 - A broken hook never crashes the server: it is isolated and switched off after repeated failures
 - A few nanoseconds of overhead per hooked call
-- `/nmshook` to list, profile, enable and disable hooks at runtime
+- `/nmshook` to list, profile, trace, enable and disable hooks at runtime, show conflicts and dump bytecode diffs
 
 **For server owners:** install it when a plugin requires it. Optionally start the server with
 `-javaagent:plugins/NMSHook-<version>.jar` to avoid a harmless JVM warning.
@@ -61,9 +62,11 @@ Requires Paper 26.1 – 26.3 and Java 25.
 **NMSHook**은 Paper 플러그인이 마인크래프트 서버 자체의 동작을 바꿀 수 있게 해 주는 라이브러리입니다.
 서버를 포크하거나 패치하지 않고, 일반 플러그인으로 런타임에 적용됩니다.
 
-- Mixin과 같은 방식의 어노테이션: `@Inject`(HEAD / TAIL / INVOKE), `@Overwrite`, `@ModifyArg`,
-  `@Redirect`, `@ModifyVariable`, `@ModifyReturnValue`, `@Shadow`
-- 람다로 바로 거는 BEFORE / AFTER / REPLACE 훅
+- Mixin과 같은 방식의 어노테이션: `@Inject`(HEAD / TAIL / INVOKE / FIELD, `@Local`), `@Overwrite`,
+  `@ModifyArg`, `@Redirect`, `@WrapOperation`(여러 플러그인이 체인), `@ModifyConstant`, `@ModifyVariable`,
+  `@ModifyReturnValue`, `@Shadow`
+- 람다로 바로 거는 BEFORE / AFTER / REPLACE / THROW 훅, 생성자 훅, 필터
+- 선택 사항인 어노테이션 프로세서로 실수를 컴파일 오류로 확인
 - 디스크립터나 파라미터 타입으로 정확한 오버로드 지정
 - 잘못된 대상은 서버 시작 시점에 바로 알려줌 ("Did you mean: hurtServer?")
 - 플러그인이 꺼지면 훅 자동 해제, 원래 코드로 복원
@@ -83,7 +86,7 @@ Requires Paper 26.1 – 26.3 and Java 25.
 | Platform | Values |
 |---|---|
 | Hangar category | Developer Tools |
-| Hangar tags | Library, Supports Folia: **no** (not declared yet) |
+| Hangar tags | Library, Supports Folia: **yes** (declared; CI tests Paper only) |
 | Modrinth project type | Plugin |
 | Modrinth categories | Library, Utility |
 | Modrinth loaders | Paper |

@@ -59,3 +59,15 @@ You replaced the NMSHook jar and reloaded. Restart the server instead.
 
 Harmless. Start the server with `-javaagent:plugins/NMSHook-<version>.jar`
 ([Server setup](server-setup.md#recommended-start-nmshook-as-a-java-agent)).
+
+## `Mixin ... conflicts with registered Mixins (strict-conflicts is on): ...`
+
+`strict-conflicts: true` is set and the Mixin competes with one that is already registered (for example
+two `@Redirect`s of the same call). Use `@WrapOperation` so both can apply, or set `strict-conflicts: false`
+to only log a warning. `/nmshook conflicts` lists the current ones.
+
+## A `@Local` / `@ModifyConstant` handler is rejected
+
+`@Local` parameters must come after the `CallbackInfo` and have exactly the type of the variable in that
+slot; `@ModifyConstant` handlers must take and return the type of the `@Constant` value (`int` for
+`intValue`, ...). The message lists what the target actually has.
