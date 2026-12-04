@@ -847,7 +847,7 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
         Object run(Object[] operands) {
             if (index >= chain.length) {
                 try {
-                    return original.invokeWithArguments(operands);
+                    return (Object) site.invoker(original).invokeExact(operands);
                 } catch (Throwable t) {
                     throw new OriginalThrew(t);
                 }
@@ -1077,8 +1077,22 @@ public final class DefaultNMSHookEngine implements NMSHookEngine {
             this.operandCount = operandCount;
         }
 
+        /** {@code original} adapted to {@code (Object[]) -> Object}, cached (much faster than invokeWithArguments). */
+        private volatile MethodHandle invoker;
+
         void rebuild() {
             chain = hooks.stream().filter(HookDefinition::isEnabled).sorted(ORDER).toArray(HookDefinition[]::new);
+        }
+
+        MethodHandle invoker(MethodHandle original) {
+            MethodHandle mh = invoker;
+            if (mh == null) {
+                // every occurrence of the instruction calls the same member, so one adapter serves all
+                mh = original.asSpreader(Object[].class, original.type().parameterCount())
+                        .asType(MethodType.methodType(Object.class, Object[].class));
+                invoker = mh;
+            }
+            return mh;
         }
 
     }

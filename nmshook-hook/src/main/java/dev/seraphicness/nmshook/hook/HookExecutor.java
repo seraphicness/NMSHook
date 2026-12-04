@@ -110,10 +110,27 @@ public final class HookExecutor {
      */
     public Object runPoint(HookDefinition hook, Object[] operands, Object pass) {
         if (!hook.isEnabled()) return pass;
+        if (hook.isTracing()) return runPointTraced(hook, operands, pass);
         boolean timed = NMSHookDebug.isProfiling();
-        boolean traced = hook.takeTrace();
-        Object[] tracedOperands = traced ? operands.clone() : null;
         long start = timed ? System.nanoTime() : 0;
+        try {
+            Object result = hook.getPointHandler().handle(operands);
+            hook.recordSuccess();
+            return result;
+        } catch (PassThrough p) {
+            throw p;
+        } catch (Throwable t) {
+            onFailure(hook, t);
+            return pass;
+        } finally {
+            hook.recordCall(timed ? System.nanoTime() - start : 0);
+        }
+    }
+
+    /** Slow path of {@link #runPoint} while {@code /nmshook trace} is active (kept out of the hot method). */
+    private Object runPointTraced(HookDefinition hook, Object[] operands, Object pass) {
+        if (!hook.takeTrace()) return runPointUntraced(hook, operands, pass);
+        String before = Trace.format(operands);
         Object result = pass;
         Throwable failure = null;
         try {
@@ -127,12 +144,24 @@ public final class HookExecutor {
             onFailure(hook, t);
             return pass;
         } finally {
-            hook.recordCall(timed ? System.nanoTime() - start : 0);
-            if (traced) {
-                logger.info("[Trace] " + hook + " operands=" + Trace.format(tracedOperands)
-                        + (failure != null ? " threw " + unwrap(failure)
-                        : " -> " + (result == pass ? "(default)" : Trace.format(result))));
-            }
+            hook.recordCall(0);
+            logger.info("[Trace] " + hook + " operands=" + before + (failure != null ? " threw " + unwrap(failure)
+                    : " -> " + (result == pass ? "(default)" : Trace.format(result))));
+        }
+    }
+
+    private Object runPointUntraced(HookDefinition hook, Object[] operands, Object pass) {
+        try {
+            Object result = hook.getPointHandler().handle(operands);
+            hook.recordSuccess();
+            return result;
+        } catch (PassThrough p) {
+            throw p;
+        } catch (Throwable t) {
+            onFailure(hook, t);
+            return pass;
+        } finally {
+            hook.recordCall(0);
         }
     }
 
@@ -155,10 +184,25 @@ public final class HookExecutor {
 
     /** @return true if the listener completed normally */
     private boolean invoke(HookDefinition hook, DefaultHookContext ctx) {
+        if (hook.isTracing()) return invokeTraced(hook, ctx);
         boolean timed = NMSHookDebug.isProfiling();
+        long start = timed ? System.nanoTime() : 0;
+        try {
+            hook.getListener().onHook(ctx);
+            hook.recordSuccess();
+            return true;
+        } catch (Throwable t) {
+            onFailure(hook, t);
+            return false;
+        } finally {
+            hook.recordCall(timed ? System.nanoTime() - start : 0);
+        }
+    }
+
+    /** Slow path of {@link #invoke} while {@code /nmshook trace} is active (kept out of the hot method). */
+    private boolean invokeTraced(HookDefinition hook, DefaultHookContext ctx) {
         boolean traced = hook.takeTrace();
         String before = traced ? Trace.format(ctx.getArgs()) : null;
-        long start = timed ? System.nanoTime() : 0;
         Throwable failure = null;
         try {
             hook.getListener().onHook(ctx);
@@ -169,7 +213,7 @@ public final class HookExecutor {
             onFailure(hook, t);
             return false;
         } finally {
-            hook.recordCall(timed ? System.nanoTime() - start : 0);
+            hook.recordCall(0);
             if (traced) {
                 String after = Trace.format(ctx.getArgs());
                 logger.info("[Trace] " + hook + " self=" + Trace.format(ctx.getInstance()) + " args=" + before

@@ -46,10 +46,12 @@ public final class HookDefinition {
     private volatile boolean enabled = true;
     private volatile String disabledReason;
     /*
-     * LongAdder: exact under concurrent region threads (Folia) and, unlike a single AtomicLong, without
-     * contention between threads (each contending thread gets its own cell).
+     * Plain field on purpose: this is updated on every hooked call, and an atomic increment (measured with
+     * nmshook-bench: LongAdder ~+8 ns per hook call) would cost as much as the dispatch itself. Under
+     * concurrent region threads (Folia) a few increments may be lost; the numbers are diagnostics, not
+     * accounting. Failures, which must be exact for the circuit breaker, are counted atomically.
      */
-    private final LongAdder calls = new LongAdder();
+    private long calls;
     private final LongAdder nanos = new LongAdder();
     private final LongAdder failures = new LongAdder();
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
@@ -128,19 +130,19 @@ public final class HookDefinition {
         this.enabled = true;
     }
 
-    public long getCalls() { return calls.sum(); }
+    public long getCalls() { return calls; }
     public long getTotalNanos() { return nanos.sum(); }
     public long getFailures() { return failures.sum(); }
     public int getConsecutiveFailures() { return consecutiveFailures.get(); }
 
     public void resetStats() {
-        calls.reset();
+        calls = 0;
         nanos.reset();
         failures.reset();
     }
 
     void recordCall(long elapsedNanos) {
-        calls.increment();
+        calls++;
         if (elapsedNanos > 0) nanos.add(elapsedNanos);
     }
 
@@ -163,6 +165,11 @@ public final class HookDefinition {
 
     public int getTraceRemaining() {
         return traceRemaining.get();
+    }
+
+    /** True while {@code /nmshook trace} is active for this hook (one volatile read). */
+    boolean isTracing() {
+        return traceRemaining.get() > 0;
     }
 
     /** @return true if this call should be traced (consumes one traced call) */

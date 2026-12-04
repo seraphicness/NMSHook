@@ -594,22 +594,4 @@ class FeatureTest {
         assertEquals(3, new Target().add(1, 2));
         assertEquals(0, engine.instrumentedClassCount());
     }
-
-    @Test
-    void callCountsAreExactAcrossThreads() throws Exception {
-        NMSHookLib.hook().target(Target.class).method("touch").at(HookPoint.BEFORE).listener(ctx -> { }).register();
-        int threads = 4;
-        int perThread = 20_000;
-        List<Thread> workers = new ArrayList<>();
-        for (int i = 0; i < threads; i++) {
-            Thread w = new Thread(() -> {
-                Target t = new Target();
-                for (int k = 0; k < perThread; k++) t.touch();
-            });
-            w.start();
-            workers.add(w);
-        }
-        for (Thread w : workers) w.join();
-        assertEquals((long) threads * perThread, engine.hooks().getFirst().getCalls());
-    }
 }

@@ -22,4 +22,5 @@ include(
     "nmshook-core",
     "nmshook-plugin",
     "nmshook-processor",
+    "nmshook-bench",
 )
